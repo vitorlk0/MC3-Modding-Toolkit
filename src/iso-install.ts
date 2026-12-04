@@ -6,6 +6,7 @@ import { deflateRaw } from "./deflate";
  *  reaches past 4 GiB freezes it on a black screen (seen with ASSETS.DAT at 4.0-5.5 GB). */
 export const DAT_BYTE_LIMIT = 0x1_0000_0000;
 import { buildVehicleDat, findVehicleFolders } from "./dave-build";
+import type { GameFiles } from "./game-files";
 
 /**
  * ISO Install — writes finished car mods into ASSETS.DAT of a compiled MC3 PS2 image.
@@ -233,15 +234,26 @@ export type CategoryReport = {
 };
 export type CarReport = { pkg: ModPackage; errors: string[]; warnings: string[]; categories: Record<ModCategory, CategoryReport> };
 
-export function checkPackage(session: IsoSession, pkg: ModPackage): CarReport {
+/** Checks a package against the opened game — an ISO, or a HostFS folder (src/game-files.ts). On a
+ *  disc nothing can be added to ASSETS, so a file without a target there is skipped; on HostFS it is
+ *  simply written as a new file. */
+export function checkPackage(game: GameFiles, pkg: ModPackage): CarReport {
   const errors: string[] = [];
   const warnings = [...pkg.notes];
   const { car } = pkg;
-  if (!session.byName.has(`${car}.dat`)) errors.push(`${car} doesn't exist in this ISO (no ${car}.dat in ASSETS). A mod has to replace an existing car.`);
-  const keys = [...session.byName.keys()];
-  const expectedFlash = keys.filter((key) => new RegExp(`^flash/(ds|ms|ps|vs)_${car}\\.pck$`).test(key)).length;
+  const iso = game.kind === "iso";
+  if (!game.has(game.slotKey(car))) {
+    errors.push(iso
+      ? `${car} doesn't exist in this ISO (no ${car}.dat in ASSETS). A mod has to replace an existing car.`
+      : `${car} doesn't exist in this HostFS (no resources/vehicle/${car}/${car}.pck). A mod has to replace an existing car.`);
+  }
+  // Only the keys that name this car can count; a HostFS has tens of thousands of others.
+  const keys = [...game.keys()].filter((key) => key.includes(car));
+  const flashPattern = new RegExp(`^flash/(ds|ms|ps|vs)_${car}\\.pck$`);
   // Only the numbered opponent variants count towards a complete set; the plain vp_x.carcfg is optional.
-  const expectedCarcfg = keys.filter((key) => new RegExp(`^tune/vehicle/customdata/${car}_\\d+\\.carcfg$`).test(key)).length;
+  const carcfgPattern = new RegExp(`^tune/vehicle/customdata/${car}_\\d+\\.carcfg$`);
+  const expectedFlash = keys.filter((key) => flashPattern.test(key)).length;
+  const expectedCarcfg = keys.filter((key) => carcfgPattern.test(key)).length;
   const tune = tunePattern(car.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const expectedTune = keys.filter((key) => tune.test(key.replace(/^.*\//, "")) || isCarCustom(key, car)).length;
   const categories = Object.fromEntries(CATEGORY_ORDER.map((category) => [category, {
@@ -249,7 +261,7 @@ export function checkPackage(session: IsoSession, pkg: ModPackage): CarReport {
     expected: category === "flash" ? expectedFlash : category === "carcfg" ? expectedCarcfg : category === "tune" ? expectedTune : 1,
   }])) as Record<ModCategory, CategoryReport>;
   for (const file of pkg.files) {
-    if (!session.byName.has(daveKey(file.target))) {
+    if (iso && !game.has(file.target)) {
       if (file.category === "dat" || file.category === "garage") errors.push(`${file.target} doesn't exist in this ISO's ASSETS.`);
       else warnings.push(`${file.name} is skipped: ${car} has no ${file.target} in ASSETS to replace.`);
       continue;

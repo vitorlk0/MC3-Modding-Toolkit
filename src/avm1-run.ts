@@ -163,16 +163,36 @@ export type FlashArrays = Map<string, AvmScalar[]>;
  *  `_global` array, items in menu order. Non-scalar items (an array inside an array) are refused —
  *  menu arrays hold strings and numbers only. */
 export function runFlashArrays(bytes: Uint8Array, label = "flash file", at?: number): FlashArrays {
-  const script = readMainScript(bytes, label, at);
+  return executeScript(readMainScript(bytes, label, at), label).arrays;
+}
+
+/** One statement of a linear main script: the actions from an empty stack back to an empty stack
+ *  (`start` inclusive, `end` exclusive, as indices into `MainScript.actions`), and the `_global`
+ *  names it writes — `_global.X = …` and `_global.X[i] = …` / `X.length = …` both write X.
+ *  `unknown` is set when it writes into something that isn't `_global` or one of its arrays. */
+export type ScriptStatement = { start: number; end: number; writes: string[]; unknown: boolean };
+
+/** Splits a main script into statements (see ScriptStatement), by running it. */
+export function scriptStatements(bytes: Uint8Array, label = "flash file"): { script: MainScript; statements: ScriptStatement[] } {
+  const script = readMainScript(bytes, label);
+  return { script, statements: executeScript(script, label).statements };
+}
+
+function executeScript(script: MainScript, label: string) {
   const global: AvmObject = { kind: "object", members: new Map() };
   const stack: AvmValue[] = [];
+  // Which _global name holds each array, for item writes (`_global.X[i] = v` sets into the array).
+  const arrayNames = new Map<AvmArray, string>();
+  const statements: ScriptStatement[] = [];
+  let current: ScriptStatement | null = null;
   const pop = (at: number): AvmValue => {
     const value = stack.pop();
     if (value === undefined) throw new Error(`${label}: stack underflow at 0x${at.toString(16)}.`);
     return value;
   };
-  for (const action of script.actions) {
+  script.actions.forEach((action, index) => {
     const at = action.offset;
+    if (!current) current = { start: index, end: index + 1, writes: [], unknown: false };
     switch (action.opcode) {
       case 0x96: stack.push(...pushValues(action.payload, script.pool, at)); break;
       case 0x1c: { // GetVariable
@@ -192,6 +212,10 @@ export function runFlashArrays(bytes: Uint8Array, label = "flash file", at?: num
         const value = pop(at);
         const key = asKey(pop(at));
         const target = pop(at);
+        const written = target === global ? String(key) : target.kind === "array" ? arrayNames.get(target) : undefined;
+        if (written === undefined) current.unknown = true;
+        else if (!current.writes.includes(written)) current.writes.push(written);
+        if (target === global && value.kind === "array") arrayNames.set(value, String(key));
         if (target.kind === "array") {
           if (key === "length") {
             const length = asCount(value);
@@ -221,7 +245,9 @@ export function runFlashArrays(bytes: Uint8Array, label = "flash file", at?: num
       case 0x88: case 0x00: case 0x07: case 0x01: case 0x28: break; // ConstantPool, End, Stop, no-op fillers
       default: throw new Error(`${label}: the main script uses opcode 0x${action.opcode.toString(16).padStart(2, "0")} at 0x${at.toString(16)}, which this reader doesn't run.`);
     }
-  }
+    if (!stack.length) { current.end = index + 1; statements.push(current); current = null; }
+  });
+  if (current) statements.push(current);
   const arrays: FlashArrays = new Map();
   for (const [name, value] of global.members) {
     if (value.kind !== "array") continue;
@@ -230,7 +256,7 @@ export function runFlashArrays(bytes: Uint8Array, label = "flash file", at?: num
       return item;
     }));
   }
-  return arrays;
+  return { arrays, statements };
 }
 
 /** An item as text, the way the menus use it (tokens, prices, statuses). */

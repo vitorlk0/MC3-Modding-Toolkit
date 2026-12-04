@@ -6,7 +6,8 @@ import type { RetargetLevel, RetargetNote } from "../../src/slot-retarget";
 /**
  * Slot Retarget pieces shared by Tools 11 and ISO Install.
  *
- * SlotPicker: a filter box and a select of slots grouped by class. Typing narrows the list — spaces,
+ * SlotPicker: a filter box and a select of slots grouped by class. A slot with a `group` ("VIP") goes
+ * into "<group> · <class>" instead, listed after the plain classes, since a select can't nest groups. Typing narrows the list — spaces,
  * underscores and the vp_ prefix don't matter ("is 300" finds vp_is300_04), and the class counts too
  * ("tuner"). Enter picks the first slot left that can be chosen.
  *
@@ -42,6 +43,8 @@ export type SlotOption = {
   tags?: string[];
   /** Replaces the name in the list, e.g. to mark the mod's own slot. */
   label?: string;
+  /** Lists the slot under "<group> · <class>" (e.g. "VIP · MUSCLE"), after the plain classes. */
+  group?: string;
 };
 
 const squash = (text: string) => text.toLowerCase().replace(/^vp_/, "").replace(/[^a-z0-9]/g, "");
@@ -62,12 +65,13 @@ export function SlotPicker({ slots, value, onChange, disabled, placeholder, comp
     const query = squash(filter);
     const groups = new Map<string, SlotOption[]>();
     for (const slot of [...slots].sort((a, b) => a.name.localeCompare(b.name))) {
-      const label = classLabel(slot.className);
+      const label = slot.group ? `${slot.group} · ${classLabel(slot.className)}` : classLabel(slot.className);
       // The chosen slot stays listed, so the select never shows a value it doesn't have.
       if (query && slot.name !== value && !squash(slot.name).includes(query) && !squash(label).includes(query)) continue;
-      groups.set(label, [...(groups.get(label) ?? []), slot]);
+      const key = `${slot.group ? 1 : 0}${label}`;
+      groups.set(key, [...(groups.get(key) ?? []), slot]);
     }
-    return [...groups].sort(([a], [b]) => a.localeCompare(b));
+    return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([key, group]) => [key.slice(1), group] as const);
   }, [slots, filter, value]);
 
   return <div className={compact ? "slot-picker compact" : "slot-picker"}>

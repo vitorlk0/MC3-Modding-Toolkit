@@ -1,7 +1,7 @@
 import { flashFileOffset, runFlashArrays, scalarText, type AvmScalar, type FlashArrays } from "./avm1-run";
 import { rewriteFlashArrays } from "./avm1-append";
-import { readEntry } from "./dave";
-import type { IsoSession, ModFile } from "./iso-install";
+import type { ModFile } from "./iso-install";
+import type { GameFiles } from "./game-files";
 import { readStrtbl, setStrtblText, strtblText, writeStrtbl } from "./strtbl";
 import { DealershipArt, LETTER_ART, LOGO_BRANDS, TYPE_ART, type IconArt } from "./dealership-art";
 
@@ -115,13 +115,15 @@ export type SlotDetailsSource = {
   sharedFiles(edits: { slot: string; edit: SlotDetailsEdit }[]): ModFile[];
 };
 
-export function openSlotDetails(session: IsoSession): SlotDetailsSource {
+export function openSlotDetails(game: GameFiles): SlotDetailsSource {
   const raw = new Map<string, Promise<Uint8Array>>();
   const asset = (path: string) => {
     let pending = raw.get(path);
     if (!pending) {
-      const entry = session.byName.get(path)?.[0];
-      pending = entry ? readEntry(session.archive, entry) : Promise.reject(new Error(`${path} is not in this ISO's ASSETS.DAT.`));
+      pending = game.read(path).then((bytes) => {
+        if (!bytes) throw new Error(`${path} is not in ${game.where}${game.kind === "iso" ? "'s ASSETS.DAT" : ""}.`);
+        return bytes;
+      });
       pending.catch(() => raw.delete(path));
       raw.set(path, pending);
     }
@@ -221,7 +223,7 @@ export function openSlotDetails(session: IsoSession): SlotDetailsSource {
       const files: ModFile[] = [];
       const named = edits.filter(({ edit }) => edit.name !== undefined || edit.shortName !== undefined);
       for (const path of named.length ? STRING_TABLES : []) {
-        if (!session.byName.has(path)) continue;
+        if (!game.has(path)) continue;
         let built: Promise<Uint8Array> | null = null;
         files.push({
           category: "shared", name: path.replace(/^.*\//, ""), sourcePath: path, target: path, size: 0,
@@ -253,7 +255,8 @@ export function openSlotDetails(session: IsoSession): SlotDetailsSource {
           category: "shared", name: "toplevel.pck", sourcePath: TOPLEVEL, target: TOPLEVEL, size: 0,
           read: () => (built ??= (async () => {
             const bytes = await asset(TOPLEVEL);
-            const top = runFlashArrays(bytes, "toplevel.pck");
+            // The arrays read once for the panel — running the VIP's script takes a while.
+            const top = await arrays();
             const changed = new Map<string, AvmScalar[]>();
             for (const { slot, edit } of dealer) {
               const index = showroomIndex(top, slot);
@@ -312,7 +315,7 @@ export function openSlotDetails(session: IsoSession): SlotDetailsSource {
         });
       }
       const branded = edits.filter(({ edit }) => edit.logo !== undefined);
-      if (branded.length && session.byName.has(GARAGE)) {
+      if (branded.length && game.has(GARAGE)) {
         let built: Promise<Uint8Array> | null = null;
         files.push({
           category: "shared", name: "garage.pck", sourcePath: GARAGE, target: GARAGE, size: 0,

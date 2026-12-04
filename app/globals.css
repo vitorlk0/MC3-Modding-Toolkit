@@ -993,11 +993,16 @@ button { color:inherit; }
 .iso-plan-row.head { position:sticky; top:0; background:var(--panel); color:#8f988f; font-weight:700; font-size:calc(9px * var(--font-scale)); letter-spacing:.1em; }
 .iso-plan-row small { color:#8f988f; }
 .iso-plan-row em { font-style:normal; font-weight:700; font-size:calc(9.5px * var(--font-scale)); letter-spacing:.04em; }
-.iso-plan-row.in-place em { color:var(--lime-soft); }
+.iso-plan-row.in-place em { color:#f0c98f; }
 .iso-plan-row.append em { color:#e0a25a; }
 .iso-plan-row.unchanged { color:#8f988f; }
 .iso-plan-row.unchanged em { color:#8f988f; }
+.iso-plan-row.remove { color:#a08a8a; }
+.iso-plan-row.remove em { color:#e07a6a; }
 .iso-plan-error { margin-bottom:16px !important; }
+.iso-plan.stale { opacity:.45; }
+.iso-plan-stale { margin:0 18px 12px !important; }
+.iso-action-buttons { display:flex; gap:8px; flex-shrink:0; align-items:center; }
 .iso-progress { width:min(420px,60vw); height:6px; margin-top:4px; border-radius:3px; background:#242924; overflow:hidden; }
 .iso-progress>div { height:100%; background:var(--lime); transition:width .2s; }
 .iso-result { display:flex; align-items:center; gap:12px; padding:13px 16px; border:1px solid #41551a; border-radius:12px; background:#131a0d; }

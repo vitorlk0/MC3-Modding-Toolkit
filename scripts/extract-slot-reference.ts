@@ -13,6 +13,7 @@ import { open, readFile, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { openIsoSession } from "../src/iso-install";
 import { readIsoCatalogues, readIsoSlot, vehicleList } from "../src/slot-reference-iso";
+import { isoGameFiles } from "../src/game-files";
 import type { PaintArrays, SlotReference, SlotReferenceData } from "../src/slot-reference";
 
 const [isoPath, vipListPath] = process.argv.slice(2);
@@ -23,7 +24,8 @@ const latin1 = (bytes: Uint8Array) => { let out = ""; for (const byte of bytes) 
 const handle = await open(isoPath, "r");
 const size = (await handle.stat()).size;
 const session = await openIsoSession({ size, async read(offset: number, length: number) { const out = new Uint8Array(length); await handle.read(out, 0, length, offset); return out; } });
-const { rims, namedRims, exhausts, stringKeys, vehicles: vanilla } = await readIsoCatalogues(session);
+const files = isoGameFiles(session);
+const { rims, namedRims, exhausts, stringKeys, vehicles: vanilla } = await readIsoCatalogues(files);
 
 const mostCommon = <T>(values: T[]) => {
   const counts = new Map<string, { value: T; n: number }>();
@@ -34,7 +36,7 @@ const mostCommon = <T>(values: T[]) => {
 type Raw = Omit<SlotReference, "plates" | "paint"> & { plates: string[] | null; paint: PaintArrays | null };
 const raw: Raw[] = [];
 for (const [index, { name, className }] of vanilla.entries()) {
-  raw.push(await readIsoSlot(session, name, index, className));
+  raw.push(await readIsoSlot(files, name, index, className));
   process.stdout.write(`\r${index + 1}/${vanilla.length} ${name}            `);
 }
 await handle.close();
