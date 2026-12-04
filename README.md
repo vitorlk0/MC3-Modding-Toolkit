@@ -31,11 +31,11 @@ dropped onto the window. Keep a backup of your files anyway.
 | --- | --- |
 | **Tools** | Loose-file tools: Visual Shop menu editor, Carcfg Randomizer, Flash Parts Mapper, Car PCK Mesh Injector, Mesh ID Sync, Car PCK Cleaner, Vehicle DAT (build / extract), Compact ISO, Exhaust Tips, Neon & Shadow and Slot Retarget |
 | **Anchors** | Anchor positions and rotations with a 3D preview and move/rotate gizmo, multi-select, mirroring and wheel/exhaust sync, plus the garage shop cameras |
-| **Meshes** | Triangle selection and moving triangles to another shader, piece IDs, shader IDs, OBJ conversion (compact by default), re-embedding loose `mesh.pck` files, removing an embedded copy, and OBJ export |
+| **Meshes** | Triangle selection, moving / rotating / scaling triangles and moving them to another shader, piece IDs, shader IDs, OBJ conversion (compact by default), re-embedding loose `mesh.pck` files, removing an embedded copy, and OBJ export |
 | **Performance** | Vehicle physics and performance values across all three PCKs at once |
 | **Textures** | Reads a car PCK's textures through its shaders (with the pieces and UVs that use each), previews, exports and replaces them; the scored scan stays as a fallback |
 | **Audio** | Engine audio curves and values, with an audible preview from the game's sound banks; RPM ranges rescale to a new top RPM, and curves copy across levels |
-| **ISO Install** | Installs the finished cars straight into the game's ISO, into the slot each was made for or any other; can rename the slot and change its dealership card, icon and special ability |
+| **ISO Install** | Installs the finished cars straight into the game's ISO or into a HostFS folder, into the slot each was made for or any other (VIP slots included); can rename the slot and change its dealership card, icon and special ability |
 
 ![The Tools tab with the Flash Parts Mapper open](docs/screenshots/tools.png)
 
@@ -134,6 +134,14 @@ Wheels are not included: they live in the shared `rim.ppf` / `tire.ppf`.
   place and written again in the target slot (~34 bytes each), keeping each vertex's crash-deformation
   data. Moving them back costs nothing. Every copy of the piece is updated: the loose file and the
   embedded copies.
+- **Moves, rotates and scales** the selected triangles: G / R / S like Blender (X/Y/Z to lock an
+  axis, Shift+axis for a plane, Ctrl to snap, Enter to confirm, Esc to cancel), or the optional drag
+  gizmo, in Global or Normal orientation. Vertices are rewritten in place on the packet's own grid,
+  so the file never changes size. **Detach** moves only the selection (offering to grow it to whole
+  strips when it would cut one); **Stretch** drags the joined neighbours along. Not tested in game
+  yet: keep a backup.
+- **Help ▸ Keyboard shortcuts** lists every shortcut and lets you rebind it; **Help ▸ Tool guide**
+  explains the Meshes tools.
 - Edits a piece's **ID**, mirrored across the HLOD/MLOD/LLOD tables, every embedded copy and the
   loose `mesh.pck`.
 - Edits a piece's **shader IDs** per material group, written to every loaded PCK that embeds the
@@ -206,6 +214,13 @@ Wheels are not included: they live in the shared `rim.ppf` / `tire.ppf`.
   the cars in an install are written together. The Mercedes/AMG icons can't be changed yet.
 - Not tested: whether the purchase charges the shown price, and career events open to one class only
   after a class change.
+- **HostFS mode** installs into the folder PCSX2 runs through HostFS instead of an ISO. The car's
+  vehicle folder is emptied first and the DAT unpacked into it, so no part of the old car is left
+  behind. Nothing is deleted: every replaced or removed file is moved to `_mc3pae_backup\<date>`
+  next to `ASSETS`, with a note of what changed. A VIP HostFS lists its own cars too, under
+  "VIP · class".
+- The install plan is built when you press **Build plan**; any change afterwards marks it outdated
+  until you update it.
 
 ## Building
 
