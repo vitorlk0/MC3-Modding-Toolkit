@@ -8,7 +8,8 @@ import { MeshEditorViewer, type MeshSelection } from "./mesh-editor-viewer";
 import { MeshPieceList } from "./mesh-piece-list";
 import { ResizeHandle } from "./resize-handle";
 import { ContextMenu, type ContextMenuState } from "./context-menu";
-import { applyTriangleCommand, countOf, flagsOf, NO_TRIANGLES, type TriangleCommand, type TriangleState } from "./mesh-selection";
+import { applyTriangleCommand, countOf, flaggedSources, flagsOf, NO_TRIANGLES, withSources, type TriangleCommand, type TriangleState } from "./mesh-selection";
+import type { ConnectMode, Matrix4Elements } from "../src/mesh-transform";
 
 const plannedFeatures = [
   { title: "Piece ID + shader editing", detail: "Edit a piece's ID and per-group shader IDs, kept in sync across the Player, Garage and Opponent PCKs." },
@@ -26,7 +27,7 @@ function defaultVisibleNames(meshes: MeshGeometry[], document: PckDocument | nul
   return new Set(meshes.filter((mesh) => !defaultHiddenReason(mesh, document, rules)).map((mesh) => mesh.name));
 }
 
-export function MeshEditorWorkspace({ document, activeRole, slots, onSelectRole, meshes, onEditPieceId, onEditGroupShader, onAssignShader, shaderBank, assetsRoot, textureVersion, onUpdateAtlas, onExportMaterials, onRecordSelection, onRegisterSelectionApplier, onUpdateEmbedded, onRemoveEmbedded, onUpdateAllEmbedded, onConvertObjs, zeroShellId, onSetZeroShellId, compactStreams, onSetCompactStreams, onExportObj, embeddedUnreadable, embeddedEmpty, objFolder, describeEmbedTarget, describePieceSize, onUndo, onRedo, canUndo, canRedo, vehicleBase, loadedCount, onOpenFolder, recentVehicleFolders, onOpenRecentFolder, onClearRecentFolders, listWidth, onResizeList }: {
+export function MeshEditorWorkspace({ document, activeRole, slots, onSelectRole, meshes, onEditPieceId, onEditGroupShader, onAssignShader, onTransformSelection, onLookNote, shaderBank, assetsRoot, textureVersion, onUpdateAtlas, onExportMaterials, onRecordSelection, onRegisterSelectionApplier, onUpdateEmbedded, onRemoveEmbedded, onUpdateAllEmbedded, onConvertObjs, zeroShellId, onSetZeroShellId, compactStreams, onSetCompactStreams, onExportObj, embeddedUnreadable, embeddedEmpty, objFolder, describeEmbedTarget, describePieceSize, onUndo, onRedo, canUndo, canRedo, vehicleBase, loadedCount, onOpenFolder, recentVehicleFolders, onOpenRecentFolder, onClearRecentFolders, listWidth, onResizeList }: {
   document: PckDocument | null;
   activeRole: VehicleRole | null;
   slots: VehicleSlots;
@@ -36,6 +37,11 @@ export function MeshEditorWorkspace({ document, activeRole, slots, onSelectRole,
   onEditGroupShader(meshName: string, group: number, newId: number): void;
   /** Moves each piece's listed triangles to the slot using `shaderId` (a new slot if it has none). */
   onAssignShader(pieces: { meshName: string; triangles: number[] }[], shaderId: number): void;
+  /** Moves/rotates/scales each piece's listed triangles by its matrix (piece coordinates). Returns why
+   *  nothing was written, or null. */
+  onTransformSelection(pieces: { meshName: string; triangles: number[]; matrix: Matrix4Elements; mode: ConnectMode }[]): string | null;
+  /** The viewer's texture note for the status bar ("" when none). */
+  onLookNote(note: string): void;
   /** The car's shader bank (index = shader ID), limited to what every loaded PCK defines; null when not found. */
   shaderBank: { id: number; name: string }[] | null;
   assetsRoot: string | null;
@@ -132,6 +138,31 @@ export function MeshEditorWorkspace({ document, activeRole, slots, onSelectRole,
     });
     if (pieces.length) onAssignShader(pieces, shaderId);
   };
+  // A transform can make sliver triangles appear or vanish, which renumbers the piece's triangles and
+  // drops its flags. What was selected and hidden is kept by strip position and put back on the
+  // piece once it comes back re-parsed. Not a step of its own: the transform is the step.
+  const pendingRemapRef = useRef(new Map<string, { selected: Set<number>; hidden: Set<number> }>());
+  const transformSelection = (pieces: { meshName: string; triangles: number[]; matrix: Matrix4Elements; mode: ConnectMode }[]) => {
+    for (const { meshName } of pieces) {
+      const mesh = visibleMeshes.find((item) => item.name === meshName);
+      if (mesh) pendingRemapRef.current.set(meshName, { selected: flaggedSources(triangles.selected, mesh), hidden: flaggedSources(triangles.hidden, mesh) });
+    }
+    const failure = onTransformSelection(pieces);
+    if (failure) pendingRemapRef.current.clear();
+    return failure;
+  };
+  useEffect(() => {
+    if (!pendingRemapRef.current.size) return;
+    let state = trianglesRef.current;
+    for (const [meshName, kept] of pendingRemapRef.current) {
+      const mesh = meshes.find((item) => item.name === meshName);
+      if (!mesh) continue;
+      if (kept.selected.size && !flagsOf(state.selected, mesh)) state = { ...state, selected: withSources(state.selected, mesh, kept.selected) };
+      if (kept.hidden.size && !flagsOf(state.hidden, mesh)) state = { ...state, hidden: withSources(state.hidden, mesh, kept.hidden) };
+    }
+    pendingRemapRef.current.clear();
+    if (state !== trianglesRef.current) { trianglesRef.current = state; setTriangles(state); }
+  }, [meshes]);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   // A fresh object per request so double-clicking the same piece twice still re-scrolls to it.
   const [revealRequest, setRevealRequest] = useState<{ meshName: string } | null>(null);
@@ -216,7 +247,7 @@ export function MeshEditorWorkspace({ document, activeRole, slots, onSelectRole,
       <div className="mesh-editor-body">
         <MeshPieceList key={vehicleBase} meshes={meshes} document={document} visibleNames={visibleNames} onSetVisible={setVisible} selection={selection} onSelect={setSelection} onEditPieceId={onEditPieceId} onEditGroupShader={onEditGroupShader} onUpdateEmbedded={onUpdateEmbedded} describeEmbedTarget={describeEmbedTarget} describePieceSize={describePieceSize} onPieceContextMenu={openPieceMenu} revealRequest={revealRequest} width={listWidth} describeTriangles={describeTriangles} />
         <ResizeHandle variant="resize-mesh-list" onDrag={onResizeList} />
-        <MeshEditorViewer meshes={meshes} visibleNames={visibleNames} document={document} selection={selection} onSelect={setSelection} onPieceContextMenu={openPieceMenu} onRevealPiece={(meshName) => setRevealRequest({ meshName })} onEditPieceId={editSelectedPieceId} onEditGroupShader={editSelectedGroupShader} onUndo={onUndo} onRedo={onRedo} canUndo={canUndo} canRedo={canRedo} selectedTriangles={triangles.selected} hiddenTriangles={triangles.hidden} onTriangleCommand={runTriangleCommand} shaderBank={shaderBank} onAssignShader={assignSelectionShader} assetsRoot={assetsRoot} textureVersion={textureVersion} onExportMaterials={onExportMaterials} />
+        <MeshEditorViewer meshes={meshes} visibleNames={visibleNames} document={document} selection={selection} onSelect={setSelection} onPieceContextMenu={openPieceMenu} onRevealPiece={(meshName) => setRevealRequest({ meshName })} onEditPieceId={editSelectedPieceId} onEditGroupShader={editSelectedGroupShader} onUndo={onUndo} onRedo={onRedo} canUndo={canUndo} canRedo={canRedo} selectedTriangles={triangles.selected} hiddenTriangles={triangles.hidden} onTriangleCommand={runTriangleCommand} shaderBank={shaderBank} onAssignShader={assignSelectionShader} onTransformSelection={transformSelection} onLookNote={onLookNote} assetsRoot={assetsRoot} textureVersion={textureVersion} onExportMaterials={onExportMaterials} />
       </div>
       {contextMenu && <ContextMenu menu={contextMenu} onClose={closeContextMenu} />}
     </main>

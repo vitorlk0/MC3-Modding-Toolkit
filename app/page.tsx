@@ -1,7 +1,9 @@
-import { tr, Tx, confirmDialog, messageDialog, setLanguage, useLanguage } from "./i18n";
+import { tr, Tx, confirmDialog, messageDialog, setLanguage, unsavedChangesDialog, useLanguage } from "./i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { AboutDialog } from "./about-dialog";
+import { GuideDialog } from "./guide-dialog";
+import { ShortcutsDialog } from "./shortcuts-dialog";
 import { DiagnosticCompareDialog } from "./diagnostics-dialog";
 import { buildDiagnosticReport, recordVehicleLoad, registerDiagnosticSource, type VehicleLoadTrace } from "./diagnostics";
 import { readFile, writeFile, readDir, stat, exists } from "@tauri-apps/plugin-fs";
@@ -11,6 +13,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { formatClipboard, hex, parseClipboard, PckDocument, type LodMeshEntry, type MeshBlobSnapshot, type Vec3 } from "../src/pck";
 import { EmptyMeshError, MeshPckDocument, defaultHiddenReason, visibilityRules, isLowLodOnly, isShadowPlane, isShellFamily, matchLodEntries, parseEmbeddedMesh, resolveGroupShaderId, resolvePieceId, sameMeshGeometry, type MeshGeometry } from "../src/mesh";
 import { moveTrianglesToShader } from "../src/mesh-slots";
+import { applyPatches, transformTriangles, type ConnectMode, type Matrix4Elements } from "../src/mesh-transform";
 import type { TriangleState } from "./mesh-selection";
 import { isShellPiece } from "../src/mesh-inject";
 import { exportMeshObj } from "../src/obj-export";
@@ -36,6 +39,7 @@ import { AudioWorkspace } from "./audio-workspace";
 import { loadRecent, pushRecent, saveRecent } from "./recent-paths";
 import { roleLabels, roles, sizeLabel, type VehicleRole, type VehicleSlots } from "./vehicle-types";
 import { ResizeHandle } from "./resize-handle";
+import { shortcutMatches } from "./shortcuts";
 
 // Every "you have unsaved work" prompt goes through the native dialog, never window.confirm. The
 // browser one renders as a page-level script dialog titled with the webview origin, and it blocks
@@ -114,7 +118,15 @@ type MeshBlobAction = {
 type SelectionAction = { kind: "selection"; meshName: string; before: TriangleState; after: TriangleState };
 // "Update atlas…": the new texture and palette bytes written over each loaded PCK's atlas, in place.
 type AtlasAction = { kind: "atlas"; meshName: string; writes: { role: VehicleRole; offset: number; before: Uint8Array; after: Uint8Array }[] };
-type MeshEditAction = PieceIdAction | ShaderIdAction | MeshBlobAction | SelectionAction | AtlasAction;
+// Transform gizmo: the vertex, normal and culling bytes rewritten in place in each loaded PCK, and the
+// loose mesh.pck files rewritten whole (they are small).
+type VertexAction = {
+  kind: "vertices";
+  meshName: string;
+  writes: { role: VehicleRole; offset: number; before: Uint8Array; after: Uint8Array }[];
+  loose: { meshName: string; before: Uint8Array; after: Uint8Array }[];
+};
+type MeshEditAction = PieceIdAction | ShaderIdAction | MeshBlobAction | SelectionAction | AtlasAction | VertexAction;
 // Selection steps are cheap and frequent; file edits can hold whole-PCK snapshots, so fewer are kept.
 const MESH_HISTORY_STEPS = 200;
 const MESH_HISTORY_FILE_EDITS = 20;
@@ -409,7 +421,8 @@ export default function App() {
   // Subscribes the whole page to the interface language: switching re-renders every text through tr().
   const language = useLanguage();
   const [meshViewRole, setMeshViewRole] = useState<VehicleRole | null>(null);
-  const [dragging, setDragging] = useState(false); const [showAbout, setShowAbout] = useState(false); const [showCompare, setShowCompare] = useState(false);
+  const [dragging, setDragging] = useState(false); const [showAbout, setShowAbout] = useState(false); const [showShortcuts, setShowShortcuts] = useState(false); const [showGuide, setShowGuide] = useState(false);
+  const closeShortcuts = useCallback(() => setShowShortcuts(false), []); const closeGuide = useCallback(() => setShowGuide(false), []); const [showCompare, setShowCompare] = useState(false);
   // Paths dropped while the Mod Toolkit is open, handed to its active tool and cleared once taken.
   const [toolkitDrop, setToolkitDrop] = useState<string[] | null>(null);
   const [texturesDrop, setTexturesDrop] = useState<string[] | null>(null);
@@ -422,6 +435,8 @@ export default function App() {
   const [isoWriting, setIsoWriting] = useState(false);
   // The Textures tab stays mounted while hidden; its unsaved edits count when closing the app.
   const [texturesPending, setTexturesPending] = useState(false);
+  // The Meshes viewer's Game look note (missing shared textures…), shown in the status bar.
+  const [meshLookNote, setMeshLookNote] = useState("");
   const [recentVehicleFolders, setRecentVehicleFolders] = useState<string[]>(() => loadRecent(VEHICLE_RECENTS_KEY));
   const [recentPpfFolders, setRecentPpfFolders] = useState<string[]>(() => loadRecent(PPF_RECENTS_KEY));
   const [panelWidths, setPanelWidths] = useState(() => loadPanelWidths());
@@ -686,6 +701,76 @@ export default function App() {
     const warnNote = warnings.length ? ` · ${warnings.length} skipped (see console)` : "";
     setStatus(`Moved ${movedTriangles} triangle${movedTriangles === 1 ? "" : "s"} in ${changedPieces} piece${changedPieces === 1 ? "" : "s"} to shader ${hex(shaderId, 2)} · ${newSlots} new slot${newSlots === 1 ? "" : "s"} · ${sizeNote}${warnNote}`);
   }, [compactStreams, meshDocs, meshDocument, refresh, slots]);
+  /**
+   * Moves, rotates or scales selected triangles (the Meshes tab's gizmo), as one Undo step. Each
+   * piece's matrix is in its own coordinates. Like Assign shader, the edit is planned on the copy the
+   * tab shows and written to every copy that draws the same geometry: the loose mesh.pck and each
+   * distinct embedded block in every loaded PCK. Embedded copies are rewritten in place
+   * (src/mesh-transform.ts), so the car PCKs keep their size.
+   */
+  const transformSelection = useCallback((pieces: { meshName: string; triangles: number[]; matrix: Matrix4Elements; mode: ConnectMode }[]) => {
+    const documents = roles.map((role) => ({ role, document: slots[role]?.document })).filter((item): item is { role: VehicleRole; document: PckDocument } => Boolean(item.document));
+    const writes: VertexAction["writes"] = [];
+    const loose: VertexAction["loose"] = [];
+    const warnings: string[] = [];
+    let movedVertices = 0, changedPieces = 0, copiesWritten = 0;
+    for (const { meshName, triangles, matrix, mode } of pieces) {
+      try {
+        const looseDoc = meshDocs.get(meshName) ?? null;
+        let geometry: MeshGeometry;
+        if (looseDoc) geometry = looseDoc.geometry;
+        else {
+          const entry = meshDocument ? matchLodEntries(meshName, meshDocument).find((item) => item.meshBlockOffset !== null) : undefined;
+          if (!meshDocument || !entry) throw new Error("no copy of this piece is loaded");
+          geometry = parseEmbeddedMesh(entry, meshDocument);
+        }
+        // Plan every copy before writing any: each one is transformed against its own offsets, and a
+        // block two LOD rows share is written once.
+        const plans: { role: VehicleRole; document: PckDocument; patches: ReturnType<typeof transformTriangles>["patches"] }[] = [];
+        let vertices = 0;
+        for (const { role, document } of documents) {
+          const seen = new Set<number>();
+          for (const entry of matchLodEntries(meshName, document)) {
+            if (entry.meshBlockOffset === null || seen.has(entry.meshBlockOffset)) continue;
+            seen.add(entry.meshBlockOffset);
+            let copy: MeshGeometry;
+            try { copy = parseEmbeddedMesh(entry, document); } catch { continue; }
+            if (!sameMeshGeometry(copy, geometry)) {
+              // Other LODs of the piece are different meshes, not stale copies.
+              if (copy.triangleSources.length === geometry.triangleSources.length) warnings.push(`${meshName} on ${roleLabels[role]} (${entry.lod.toUpperCase()}): its embedded copy differs from the one shown, so it was left as is (sync it first)`);
+              continue;
+            }
+            const result = transformTriangles(document.bytes, copy, triangles, matrix, mode);
+            vertices = Math.max(vertices, result.vertices);
+            if (result.patches.length) plans.push({ role, document, patches: result.patches });
+          }
+        }
+        const looseResult = looseDoc ? transformTriangles(looseDoc.bytes, looseDoc.geometry, triangles, matrix, mode) : null;
+        if (looseResult) vertices = Math.max(vertices, looseResult.vertices);
+        if (!plans.length && !looseResult?.patches.length) continue;
+        for (const { role, document, patches } of plans) {
+          for (const patch of patches) writes.push({ role, offset: patch.offset, before: document.writeFieldBytes(patch.offset, patch.bytes), after: patch.bytes.slice() });
+          copiesWritten += 1;
+        }
+        if (looseDoc && looseResult?.patches.length) {
+          const before = looseDoc.bytes.slice();
+          looseDoc.setContents(applyPatches(looseDoc.bytes, looseResult.patches));
+          loose.push({ meshName, before, after: looseDoc.bytes.slice() });
+          copiesWritten += 1;
+        }
+        movedVertices += vertices; changedPieces += 1;
+      } catch (error) {
+        warnings.push(`${meshName}: ${error instanceof Error ? error.message : "unknown error"}`);
+      }
+    }
+    if (writes.length || loose.length) pushMeshHistory({ kind: "vertices", meshName: "Transform", writes, loose });
+    refresh();
+    if (warnings.length) console.warn("Transform warnings:", warnings);
+    if (!changedPieces) { setStatus(warnings.length ? `Nothing moved · ${warnings[0]}` : "Nothing moved."); return warnings[0] ?? null; }
+    const warnNote = warnings.length ? ` · ${warnings.length} skipped (see console)` : "";
+    setStatus(`Transformed ${movedVertices.toLocaleString()} vertices in ${changedPieces} piece${changedPieces === 1 ? "" : "s"} · ${copiesWritten} cop${copiesWritten === 1 ? "y" : "ies"} rewritten in place · same size${warnNote}`);
+    return null;
+  }, [meshDocs, meshDocument, pushMeshHistory, refresh, slots]);
   /** The viewed car's shader bank, cut to the IDs every loaded PCK has (213 of 217 cars agree). */
   const shaderBank = useMemo(() => {
     const bank = meshDocument?.shaderBank();
@@ -963,6 +1048,18 @@ export default function App() {
       const order = direction === "before" ? [...entry.writes.keys()].reverse() : [...entry.writes.keys()];
       for (const i of order) documents[i].writeFieldBytes(entry.writes[i].offset, entry.writes[i][direction]);
       setAtlasVersion((value) => value + 1);
+      return;
+    }
+    if (entry.kind === "vertices") {
+      const documents = entry.writes.map((write) => documentFor(write.role));
+      const looseDocs = entry.loose.map((item) => {
+        const doc = meshDocs.get(item.meshName);
+        if (!doc) throw new Error(`${item.meshName} is no longer loaded`);
+        return doc;
+      });
+      const order = direction === "before" ? [...entry.writes.keys()].reverse() : [...entry.writes.keys()];
+      for (const i of order) documents[i].writeFieldBytes(entry.writes[i].offset, entry.writes[i][direction]);
+      entry.loose.forEach((item, i) => looseDocs[i].setContents(item[direction]));
       return;
     }
     if (entry.kind === "meshBlob") {
@@ -1278,8 +1375,9 @@ export default function App() {
     }
     const nextDocument = next[role]!.document; setWorkingRole(role); setSelectedIndices(new Set([0])); setExpanded(new Set(nextDocument.roots)); setSearch(""); setListSearch(""); setStatus(`${roleLabels[role]} is now the working PCK · synchronization still occurs only when saving`);
   }, [document, slots, workingRole]);
-  const save = useCallback(async (saveAs = false) => {
-    setMenu(null); if (!document || !workingRole) return; const changed = [...document.dirtyIndices]; const prepared = emptySlots(); let writtenCount = 0;
+  /** Returns true once every file was written and verified. */
+  const save = useCallback(async (saveAs = false): Promise<boolean> => {
+    setMenu(null); if (!document || !workingRole) return false; const changed = [...document.dirtyIndices]; const prepared = emptySlots(); let writtenCount = 0;
     try {
       for (const role of roles) { const slot = slots[role]; if (!slot) continue; const target = role === workingRole ? document : slot.document.clone(); if (role !== workingRole) target.syncAnchorsFrom(document, changed); prepared[role] = { ...slot, document: target }; }
       // Piece-ID edits can originate from any loaded role — the Mesh Editor's own role selector is
@@ -1392,7 +1490,8 @@ export default function App() {
       if (shaderSyncWarnings.length) console.warn("Shader sync warnings:", shaderSyncWarnings);
       const garageNoteText = garageCameras ? ` · ${garageCameras} shop camera${garageCameras === 1 ? "" : "s"} saved to ${garage!.document.name}` : "";
       setStatus(`${loaded.length} vehicle PCK${loaded.length === 1 ? "" : "s"} ${destination} · ${changed.length} changed anchor${changed.length === 1 ? "" : "s"} synchronized on save${pieceIdNote}${shaderNote}${shaderWarnNote}${meshNote}${reclaimNote}${garageNoteText}`);
-    } catch (error) { setStatus(`Save failed${writtenCount ? ` after writing ${writtenCount} file${writtenCount === 1 ? "" : "s"}` : ""}. In-memory edits are intact. ${error instanceof Error ? error.message : ""}`.trim()); }
+      return true;
+    } catch (error) { setStatus(`Save failed${writtenCount ? ` after writing ${writtenCount} file${writtenCount === 1 ? "" : "s"}` : ""}. In-memory edits are intact. ${error instanceof Error ? error.message : ""}`.trim()); return false; }
   }, [document, garage, meshDocs, refresh, slots, workingRole]);
   const closeVehicle = useCallback(async () => { setMenu(null); if (anySlotDirty && !await confirmDiscard("Discard the unsaved changes in this vehicle set?")) return; perfUndoRef.current = []; perfRedoRef.current = []; audioUndoRef.current = []; audioRedoRef.current = []; pieceIdUndoRef.current = []; pieceIdRedoRef.current = []; setSlots(emptySlots()); setMeshDocs(new Map()); setVisibleMeshAnchors(new Set()); setMeshErrors(0); setWorkingRole(null); setVehicleBase(""); setSelectedIndices(new Set([0])); setGarage(null); setGarageNote(""); setLookThrough(false); setStatus("Vehicle set closed"); }, [anySlotDirty]);
   const reload = useCallback(async () => {
@@ -1732,8 +1831,12 @@ export default function App() {
     getCurrentWindow().onCloseRequested(async (event) => {
       event.preventDefault();
       if (isoWriting) { await messageDialog("An ISO is being written. Wait for the install to finish before closing the app.", { title: "Install in progress", kind: "warning" }); return; }
-      const shouldClose = (!anySlotDirty && !texturesPending) || await confirmDialog("Discard the unsaved changes and close the app?", { title: "Unsaved changes", kind: "warning" });
-      if (!shouldClose) return;
+      if (anySlotDirty || texturesPending) {
+        // Save only covers the vehicle set; a texture edit is saved from its own tab.
+        const choice = await unsavedChangesDialog(anySlotDirty);
+        if (choice === "cancel") return;
+        if (choice === "save" && (!await saveRef.current() || texturesPending)) return;
+      }
       try { await getCurrentWindow().destroy(); }
       catch (error) { setStatus(error instanceof Error ? `Could not close the window: ${error.message}` : "Could not close the window."); }
     }).then((fn) => { cancelled ? fn() : (unlisten = fn); });
@@ -1742,22 +1845,27 @@ export default function App() {
     // keeps preventing the close with a stale `anySlotDirty` captured in its closure.
     return () => { cancelled = true; unlisten?.(); };
   }, [anySlotDirty, texturesPending, isoWriting]);
+  // The close handler is registered once per dirty-flag change; it reaches the current save through this.
+  const saveRef = useRef(() => Promise.resolve(false));
+  useEffect(() => { saveRef.current = () => save(false); }, [save]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey)) return;
       // Each Mod Toolkit tool binds its own Open and Save against the file it holds; leaving these
       // active underneath would run the vehicle set's versions from a tab that has no vehicle.
       if (workspace === "toolkit" || workspace === "textures" || workspace === "iso") return;
-      const pressed = event.key.toLowerCase();
-      if (pressed === "o") { event.preventDefault(); void openFiles(); return; }
-      if (pressed === "s") { event.preventDefault(); void save(event.shiftKey); return; }
-      if (pressed === "z" && !event.shiftKey) { event.preventDefault(); workspace === "mesh" ? meshUndo() : workspace === "performance" ? perfUndo() : workspace === "audio" ? audioUndo() : cameraMode ? cameraUndo() : undo(); return; }
-      if (pressed === "y" || (pressed === "z" && event.shiftKey)) { event.preventDefault(); workspace === "mesh" ? meshRedo() : workspace === "performance" ? perfRedo() : workspace === "audio" ? audioRedo() : cameraMode ? cameraRedo() : redo(); return; }
+      const target = event.target as HTMLElement | null;
+      // Typing in a field: only the Ctrl combos (Save, Undo…) reach the app, plain keys stay the field's.
+      if (target && /^(input|textarea|select)$/i.test(target.tagName) && !(event.ctrlKey || event.metaKey)) return;
+      if (shortcutMatches("global.open", event)) { event.preventDefault(); void openFiles(); return; }
+      if (shortcutMatches("global.saveAs", event)) { event.preventDefault(); void save(true); return; }
+      if (shortcutMatches("global.save", event)) { event.preventDefault(); void save(false); return; }
+      if (shortcutMatches("global.undo", event)) { event.preventDefault(); workspace === "mesh" ? meshUndo() : workspace === "performance" ? perfUndo() : workspace === "audio" ? audioUndo() : cameraMode ? cameraUndo() : undo(); return; }
+      if (shortcutMatches("global.redo", event)) { event.preventDefault(); workspace === "mesh" ? meshRedo() : workspace === "performance" ? perfRedo() : workspace === "audio" ? audioRedo() : cameraMode ? cameraRedo() : redo(); return; }
       // The shop camera tab has no anchor selection to copy, paste or mirror.
-      if (cameraMode) return;
-      if (workspace === "anchor" && event.shiftKey && pressed === "c") { event.preventDefault(); void copyValues(); return; }
-      if (workspace === "anchor" && event.shiftKey && pressed === "v") { event.preventDefault(); void pasteValues(); return; }
-      if (workspace === "anchor" && event.shiftKey && pressed === "m") { event.preventDefault(); mirrorSelection(); }
+      if (cameraMode || workspace !== "anchor") return;
+      if (shortcutMatches("anchors.copy", event)) { event.preventDefault(); void copyValues(); return; }
+      if (shortcutMatches("anchors.paste", event)) { event.preventDefault(); void pasteValues(); return; }
+      if (shortcutMatches("anchors.mirror", event)) { event.preventDefault(); mirrorSelection(); }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -1824,7 +1932,7 @@ export default function App() {
         : workspace === "performance" ? <div className="menu-wrap"><button className={menu === "edit" ? "active" : ""} onClick={() => setMenu(menu === "edit" ? null : "edit")}>{tr("Edit")}</button>{menu === "edit" && <div className="dropdown"><MenuItem shortcut="Ctrl+Z" disabled={!perfUndoRef.current.length} onClick={perfUndo}>{tr("Undo")}</MenuItem><MenuItem shortcut="Ctrl+Y" disabled={!perfRedoRef.current.length} onClick={perfRedo}>{tr("Redo")}</MenuItem></div>}</div>
         : workspace === "audio" ? <div className="menu-wrap"><button className={menu === "edit" ? "active" : ""} onClick={() => setMenu(menu === "edit" ? null : "edit")}>{tr("Edit")}</button>{menu === "edit" && <div className="dropdown"><MenuItem shortcut="Ctrl+Z" disabled={!audioUndoRef.current.length} onClick={audioUndo}>{tr("Undo")}</MenuItem><MenuItem shortcut="Ctrl+Y" disabled={!audioRedoRef.current.length} onClick={audioRedo}>{tr("Redo")}</MenuItem></div>}</div>
         : <div className="menu-wrap"><button className={menu === "edit" ? "active" : ""} onClick={() => setMenu(menu === "edit" ? null : "edit")}>{tr("Edit")}</button>{menu === "edit" && <div className="dropdown"><MenuItem shortcut="Ctrl+Z" disabled={!pieceIdUndoRef.current.length} onClick={meshUndo}>{tr("Undo")}</MenuItem><MenuItem shortcut="Ctrl+Y" disabled={!pieceIdRedoRef.current.length} onClick={meshRedo}>{tr("Redo")}</MenuItem></div>}</div>}
-      <div className="menu-wrap"><button className={menu === "help" ? "active" : ""} onClick={() => setMenu(menu === "help" ? null : "help")}>{tr("Help")}</button>{menu === "help" && <div className="dropdown"><MenuItem onClick={() => void saveDiagnosticReport()}>{tr("Save diagnostic report…")}</MenuItem><MenuItem onClick={() => { setShowCompare(true); setMenu(null); }}>{tr("Compare diagnostic reports…")}</MenuItem><div className="separator" /><MenuItem onClick={() => { setShowAbout(true); setMenu(null); }}>{tr("About")}</MenuItem></div>}</div>
+      <div className="menu-wrap"><button className={menu === "help" ? "active" : ""} onClick={() => setMenu(menu === "help" ? null : "help")}>{tr("Help")}</button>{menu === "help" && <div className="dropdown"><MenuItem onClick={() => { setShowGuide(true); setMenu(null); }}>{tr("Tool guide")}</MenuItem><MenuItem onClick={() => { setShowShortcuts(true); setMenu(null); }}>{tr("Keyboard shortcuts…")}</MenuItem><div className="separator" /><MenuItem onClick={() => void saveDiagnosticReport()}>{tr("Save diagnostic report…")}</MenuItem><MenuItem onClick={() => { setShowCompare(true); setMenu(null); }}>{tr("Compare diagnostic reports…")}</MenuItem><div className="separator" /><MenuItem onClick={() => { setShowAbout(true); setMenu(null); }}>{tr("About")}</MenuItem></div>}</div>
     </div>
 
     {workspace === "anchor" && (!document ? <main className="welcome"><div className={`drop-card ${dragging ? "dragging" : ""}`}><div className="file-glyph"><span>{tr("PCK×3")}</span></div><p className="eyebrow">{tr("VEHICLE ANCHOR WORKSPACE")}</p><h1><Tx t="Open the vehicle folder.{0}Edit the whole PCK set." v={[<br />]} /></h1><p className="welcome-copy">{tr("Player, Garage and Opponent are detected as one set. Standalone mesh.pck geometry from the folder is decoded locally for a live solid-color preview.")}</p><div className="welcome-actions"><button className="primary" onClick={() => void openFolder()}>{tr("Open vehicle folder")}</button><button className="secondary" onClick={() => void openFiles()}>{tr("Open PCK file(s)")}</button></div><p className="drop-hint">{tr("or drag and drop the complete vehicle folder")}</p>{recentVehicleFolders.length > 0 && <div className="recent-folders"><div className="recent-folders-heading"><span>{tr("Recent folders")}</span><button className="link-button" onClick={clearVehicleRecents}>{tr("Clear list")}</button></div><div className="recent-folders-list">{recentVehicleFolders.map((path) => <button key={path} className="recent-folder-item" title={path} onClick={() => void openVehicleFolderAtPath(path)}>{basename(path)}</button>)}</div></div>}<div className="capability-row"><span><Tx t="Set {0}" v={[<b>{tr("Player · Garage · Opponent")}</b>]} /></span><span><Tx t="Preview {0}" v={[<b>{tr("External mesh.pck geometry")}</b>]} /></span><span><Tx t="Save {0}" v={[<b>{tr("Deferred synchronization")}</b>]} /></span></div></div></main> : <main className="workspace" style={{ "--nav-width": `${panelWidths.nav}px`, "--editor-width": `${panelWidths.editor}px` } as React.CSSProperties}>
@@ -1918,15 +2026,17 @@ export default function App() {
       <ResizeHandle variant="resize-editor" onDrag={resizeEditor} />
       <MeshViewer document={document} assetsRoot={anchorAssetsRoot} textureVersion={atlasVersion} selected={selected} multiSelected={selectedIndices} meshes={anchorMeshes} visibleAnchors={visibleMeshAnchors} referenceGeometry={referenceGeometry} rimSizeInches={rimSizeInches} revision={revision} onMoveSelection={moveSelection} onRotateSelection={rotateSelection} canRotate={document.rotationEditable && !positionLocked} cameraEdit={cameraMode && garage && cameraPoints ? { camera: garageToPck(cameraPoints.camera), target: garageToPck(cameraPoints.target), handle: cameraHandle, lookThrough, targetPlane, safeAreas, fov: garage.fov, aspect: cameraAspects[cameraAspect], onSelectHandle: setCameraHandle, onToggleLookThrough: () => setLookThrough((value) => !value), onMove: moveShopCamera } : null} />
     </main>)}
-    {workspace === "mesh" && <div className="mesh-editor-shell"><MeshEditorWorkspace document={meshDocument} activeRole={meshRole} slots={slots} onSelectRole={setMeshViewRole} meshes={meshEditorMeshes} onEditPieceId={editPieceId} onEditGroupShader={editGroupShader} onAssignShader={assignShader} shaderBank={shaderBank} assetsRoot={meshAssetsRoot} textureVersion={atlasVersion} onUpdateAtlas={() => void updateAtlas()} onExportMaterials={() => void exportMaterials()} onRecordSelection={recordSelection} onRegisterSelectionApplier={registerSelectionApplier} onUpdateEmbedded={updateEmbeddedMesh} onRemoveEmbedded={removeEmbeddedPiece} onUpdateAllEmbedded={updateAllEmbeddedMeshes} onConvertObjs={() => void chooseObjFolder()} zeroShellId={zeroShellId} onSetZeroShellId={setZeroShellId} compactStreams={compactStreams} onSetCompactStreams={setCompactStreams} onExportObj={(mesh) => void exportPieceObj(mesh)} embeddedUnreadable={embeddedOnly.unreadable} embeddedEmpty={embeddedOnly.empty} objFolder={objFolder} describeEmbedTarget={describeEmbedTarget} describePieceSize={describePieceSize} onUndo={meshUndo} onRedo={meshRedo} canUndo={pieceIdUndoRef.current.length > 0} canRedo={pieceIdRedoRef.current.length > 0} vehicleBase={vehicleBase} loadedCount={loadedCount} onOpenFolder={() => void openFolder()} recentVehicleFolders={recentVehicleFolders} onOpenRecentFolder={(path) => void openVehicleFolderAtPath(path)} onClearRecentFolders={clearVehicleRecents} listWidth={panelWidths.meshList} onResizeList={resizeMeshList} /></div>}
+    {workspace === "mesh" && <div className="mesh-editor-shell"><MeshEditorWorkspace document={meshDocument} activeRole={meshRole} slots={slots} onSelectRole={setMeshViewRole} meshes={meshEditorMeshes} onEditPieceId={editPieceId} onEditGroupShader={editGroupShader} onAssignShader={assignShader} onTransformSelection={transformSelection} onLookNote={setMeshLookNote} shaderBank={shaderBank} assetsRoot={meshAssetsRoot} textureVersion={atlasVersion} onUpdateAtlas={() => void updateAtlas()} onExportMaterials={() => void exportMaterials()} onRecordSelection={recordSelection} onRegisterSelectionApplier={registerSelectionApplier} onUpdateEmbedded={updateEmbeddedMesh} onRemoveEmbedded={removeEmbeddedPiece} onUpdateAllEmbedded={updateAllEmbeddedMeshes} onConvertObjs={() => void chooseObjFolder()} zeroShellId={zeroShellId} onSetZeroShellId={setZeroShellId} compactStreams={compactStreams} onSetCompactStreams={setCompactStreams} onExportObj={(mesh) => void exportPieceObj(mesh)} embeddedUnreadable={embeddedOnly.unreadable} embeddedEmpty={embeddedOnly.empty} objFolder={objFolder} describeEmbedTarget={describeEmbedTarget} describePieceSize={describePieceSize} onUndo={meshUndo} onRedo={meshRedo} canUndo={pieceIdUndoRef.current.length > 0} canRedo={pieceIdRedoRef.current.length > 0} vehicleBase={vehicleBase} loadedCount={loadedCount} onOpenFolder={() => void openFolder()} recentVehicleFolders={recentVehicleFolders} onOpenRecentFolder={(path) => void openVehicleFolderAtPath(path)} onClearRecentFolders={clearVehicleRecents} listWidth={panelWidths.meshList} onResizeList={resizeMeshList} /></div>}
     {workspace === "performance" && <PerformanceWorkspace slots={slots} workingRole={workingRole} vehicleBase={vehicleBase} loadedCount={loadedCount} revision={revision} onApply={applyPerformance} onStatus={setStatus} onOpenFolder={() => void openFolder()} recentVehicleFolders={recentVehicleFolders} onOpenRecentFolder={(path) => void openVehicleFolderAtPath(path)} onClearRecentFolders={clearVehicleRecents} />}
     {workspace === "audio" && <AudioWorkspace slots={slots} workingRole={workingRole} vehicleBase={vehicleBase} loadedCount={loadedCount} revision={revision} onApply={applyAudio} onStatus={setStatus} onOpenFolder={() => void openFolder()} recentVehicleFolders={recentVehicleFolders} onOpenRecentFolder={(path) => void openVehicleFolderAtPath(path)} onClearRecentFolders={clearVehicleRecents} />}
     <div className="workspace-host" style={{ display: workspace === "textures" ? "contents" : "none" }}><TextureWorkspace active={workspace === "textures"} dropped={texturesDrop} onConsumeDrop={() => setTexturesDrop(null)} onStatus={setStatus} isPathBlocked={isVehiclePathBlocked} onPendingChange={setTexturesPending} menuRef={textureMenu} /></div>
     {workspace === "iso" && <IsoInstallWorkspace dropped={isoDrop} onConsumeDrop={() => setIsoDrop(null)} onStatus={setStatus} onBusyChange={setIsoWriting} />}
     {workspace === "toolkit" && <ModToolkitWorkspace onStatus={setStatus} dirtyVehiclePaths={dirtyVehiclePaths} dropped={toolkitDrop} onConsumeDrop={() => setToolkitDrop(null)} onBusyChange={setIsoWriting} />}
-    <footer className="statusbar"><div><span className="status-light" />{tr(status)}</div><div>{workspace === "toolkit" ? tr("Loose files · each tool saves over the file it opened") : workspace === "iso" ? tr("Writes into the opened ISO · make a backup first") : workspace === "textures" ? tr("Loose file · saves over the PCK it opened") : document ? tr(`${loadedCount}/3 PCKs · ${roleLabels[workingRole!]} working · ${anySlotDirty ? `${pendingCount} pending change${pendingCount === 1 ? "" : "s"}` : "Saved state"}`) : tr("Open a vehicle folder to begin")}</div></footer>
+    <footer className="statusbar"><div><span className="status-light" />{tr(status)}</div>{workspace === "mesh" && meshLookNote && <div className="status-note" title={tr(meshLookNote)}>{tr(meshLookNote)}</div>}<div>{workspace === "toolkit" ? tr("Loose files · each tool saves over the file it opened") : workspace === "iso" ? tr("Writes into the opened ISO or HostFS folder") : workspace === "textures" ? tr("Loose file · saves over the PCK it opened") : document ? tr(`${loadedCount}/3 PCKs · ${roleLabels[workingRole!]} working · ${anySlotDirty ? `${pendingCount} pending change${pendingCount === 1 ? "" : "s"}` : "Saved state"}`) : tr("Open a vehicle folder to begin")}</div></footer>
     {dragging && <div className="drop-overlay"><div>{workspace === "textures" ? <><strong>{tr("Drop a PCK")}</strong><span>{tr("Car or Flash/UI PCK — it opens here and is scanned for textures")}</span></> : workspace === "iso" ? <><strong>{tr("Drop an ISO or mod ZIPs")}</strong><span>{tr("An .iso opens as the target; ZIPs and folders are added as car mods")}</span></> : workspace === "toolkit" ? <><strong>{tr("Drop a file for this tool")}</strong><span>{tr("The active tool takes the file types it supports")}</span></> : <><strong>{tr("Drop vehicle folder")}</strong><span>{tr("The PCK set and external mesh geometry will be loaded together")}</span></>}</div></div>}
     {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
+    {showShortcuts && <ShortcutsDialog onClose={closeShortcuts} />}
+    {showGuide && <GuideDialog onClose={closeGuide} />}
     {showCompare && <DiagnosticCompareDialog onClose={() => setShowCompare(false)} />}
   </div>;
 }

@@ -109,3 +109,14 @@ export function Tx({ t, v = [] }: { t: string; v?: ReactNode[] }) {
 type DialogOptions = { title?: string; kind?: "info" | "warning" | "error" };
 export const confirmDialog = (text: string, options?: DialogOptions) => confirm(tr(text), options ? { ...options, title: options.title && tr(options.title) } : undefined);
 export const messageDialog = (text: string, options?: DialogOptions) => message(tr(text), options ? { ...options, title: options.title && tr(options.title) } : undefined);
+/** Quit with unsaved changes: Discard / Save / Cancel. Save is offered only when the vehicle set has
+ *  changes (a texture edit is saved from its own tab). */
+export async function unsavedChangesDialog(canSave: boolean): Promise<"discard" | "save" | "cancel"> {
+  const discard = tr("Discard"), saveLabel = tr("Save"), cancel = tr("Cancel");
+  const text = tr(canSave ? "Quit and discard the unsaved changes?" : "Quit and discard the unsaved texture changes?");
+  const options = { title: tr("Unsaved changes"), kind: "warning" as const };
+  // The result is the button's label, or the default name ("Ok", "Yes", "No") on some platforms.
+  if (!canSave) { const result = await message(text, { ...options, buttons: { ok: discard, cancel } }); return result === discard || result === "Ok" ? "discard" : "cancel"; }
+  const result = await message(text, { ...options, buttons: { yes: discard, no: saveLabel, cancel } });
+  return result === discard || result === "Yes" ? "discard" : result === saveLabel || result === "No" ? "save" : "cancel";
+}

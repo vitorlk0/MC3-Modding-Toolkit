@@ -8,9 +8,11 @@ import type { MeshGeometry } from "../src/mesh";
  * raycaster reports on the full index). Nothing here touches a PCK, so none of it marks a file dirty
  * or goes on the undo stack.
  *
- * A piece is re-parsed after every shader or ID edit, so its geometry object changes while its
- * triangles stay the same. Each entry records a signature of the geometry it was made for (a hash of
- * positions and indices) and is ignored once the piece's geometry really changes (Sync, Convert OBJs).
+ * A piece is re-parsed after every shader, ID or transform edit, so its geometry object changes while
+ * its triangles stay the same. Each entry records a signature of the triangles it was made for (a hash
+ * of where each one sits in the strips, `triangleSources`, and its material group) and is ignored once
+ * that changes (Assign shader, Sync, Convert OBJs). Positions are left out on purpose: moving the
+ * selection with the gizmo keeps it selected.
  */
 
 type FlagEntry = { signature: number; flags: Uint8Array; count: number };
@@ -42,11 +44,10 @@ const signatures = new WeakMap<MeshGeometry, number>();
 function geometrySignature(mesh: MeshGeometry) {
   const cached = signatures.get(mesh);
   if (cached !== undefined) return cached;
-  // FNV-1a over the raw bits of the positions, then the indices.
+  // FNV-1a over each triangle's strip position, then the material group of its first corner.
   let hash = 0x811c9dc5;
-  const mix = (words: ArrayLike<number>) => { for (let i = 0; i < words.length; i += 1) { hash ^= words[i]; hash = Math.imul(hash, 0x01000193); } };
-  mix(new Uint32Array(mesh.positions.buffer, mesh.positions.byteOffset, mesh.positions.length));
-  mix(mesh.indices);
+  const mix = (word: number) => { hash ^= word; hash = Math.imul(hash, 0x01000193); };
+  for (let triangle = 0; triangle < mesh.triangleSources.length; triangle += 1) { mix(mesh.triangleSources[triangle]); mix(mesh.vertexGroupIndices[mesh.indices[triangle * 3]]); }
   const signature = (hash ^ mesh.indices.length) >>> 0;
   signatures.set(mesh, signature);
   return signature;
@@ -57,6 +58,25 @@ export function flagsOf(state: TriangleFlags, mesh: MeshGeometry): Uint8Array | 
   const entry = state.get(mesh.name);
   if (!entry || entry.flags.length !== triangleCount(mesh) || entry.signature !== geometrySignature(mesh)) return null;
   return entry.flags;
+}
+
+/** The strip positions (`triangleSources`) of a piece's flagged triangles: what still names the same
+ *  triangles after an edit that makes slivers appear or vanish and so renumbers them. */
+export function flaggedSources(state: TriangleFlags, mesh: MeshGeometry): Set<number> {
+  const flags = flagsOf(state, mesh);
+  const sources = new Set<number>();
+  if (flags) flags.forEach((flag, triangle) => { if (flag) sources.add(mesh.triangleSources[triangle]); });
+  return sources;
+}
+
+/** `state` with the piece's flags set to the triangles at these strip positions (none: the entry goes). */
+export function withSources(state: TriangleFlags, mesh: MeshGeometry, sources: Set<number>): TriangleFlags {
+  const flags = new Uint8Array(triangleCount(mesh));
+  let count = 0;
+  mesh.triangleSources.forEach((source, triangle) => { if (sources.has(source)) { flags[triangle] = 1; count += 1; } });
+  const next = new Map(state);
+  if (count) next.set(mesh.name, { signature: geometrySignature(mesh), flags, count }); else next.delete(mesh.name);
+  return next;
 }
 
 export function countOf(state: TriangleFlags, mesh: MeshGeometry) {

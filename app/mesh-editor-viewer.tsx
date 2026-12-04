@@ -2,6 +2,9 @@ import { tr, Tx } from "./i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { TransformControls } from "three/addons/controls/TransformControls.js";
+import { planMove, verticesToMove, type ConnectMode, type Matrix4Elements } from "../src/mesh-transform";
+import { shortcutLabel, shortcutMatches, subscribeShortcuts } from "./shortcuts";
 import { hex, type PckDocument } from "../src/pck";
 import { applyAnchorRotation } from "./anchor-rotation";
 import { anchorWorldPosition, matchLodEntries, resolveGroupShaderId, resolvePieceId, type MeshGeometry } from "../src/mesh";
@@ -38,7 +41,28 @@ type ViewerRuntime = {
   selectionMaterial: THREE.MeshBasicMaterial;
   pickMaterial: THREE.ShaderMaterial;
   uvChecker: THREE.Texture;
+  transformControls: TransformControls;
+  /** What the gizmo moves: sits on the selection's pivot, turned to the chosen orientation. */
+  gizmoTarget: THREE.Object3D;
 };
+type TransformMode = "translate" | "rotate" | "scale";
+/** Global: the world axes. Normal: Z along the selection's average normal (Blender's Normal orientation). */
+type GizmoOrientation = "global" | "normal";
+const TRANSFORM_MODE_KEY = "mc3pae.meshTransformMode";
+const GIZMO_ORIENTATION_KEY = "mc3pae.meshGizmoOrientation";
+const GIZMO_SHOWN_KEY = "mc3pae.meshGizmoShown";
+const CONNECT_MODE_KEY = "mc3pae.meshConnectMode";
+const AXIS_NAMES = ["X", "Y", "Z"] as const;
+const AXIS_COLORS = [0xff4040, 0x60e040, 0x4080ff];
+/** A G / R / S transform that follows the mouse, Blender style. `constraint` locks it to one axis of
+ *  the orientation, or (plane) to the other two. */
+type ModalConstraint = { axis: 0 | 1 | 2; plane: boolean } | null;
+const TRANSFORM_LABELS: Record<TransformMode, string> = { translate: "Move", rotate: "Rotate", scale: "Scale" };
+// Shift while dragging: 15 degree turns, 1 cm moves, 10% scale steps.
+const ROTATION_SNAP = THREE.MathUtils.degToRad(15), TRANSLATION_SNAP = 0.01, SCALE_SNAP = 0.1;
+/** A gizmo drag: where the gizmo started and, per piece, the vertices it moves and where they were. */
+type TransformDrag = { start: THREE.Matrix4; pieces: { object: THREE.Mesh; parsed: MeshGeometry; triangles: number[]; vertices: number[]; original: Float32Array }[] };
+export type TransformRequest = { meshName: string; triangles: number[]; matrix: Matrix4Elements; mode: ConnectMode };
 type TriangleHit = { parsed: MeshGeometry; triangle: number };
 type BoxRect = { left: number; top: number; right: number; bottom: number };
 type SelectTool = "none" | "box" | "brush";
@@ -98,6 +122,11 @@ function writeVisibleIndex(geometry: THREE.BufferGeometry, parsed: MeshGeometry,
   return Uint32Array.from(faces);
 }
 
+/** A world-space change as the piece's own coordinates see it: W^-1 * delta * W. */
+function pieceMatrix(object: THREE.Object3D, delta: THREE.Matrix4) {
+  return object.matrixWorld.clone().invert().multiply(delta).multiply(object.matrixWorld);
+}
+
 /** Frees a piece object's GPU data, with its edge lines and selection overlay. The materials those
  *  children use are shared by the whole viewer and stay. */
 function disposePieceObject(object: THREE.Mesh) {
@@ -155,7 +184,7 @@ function ShaderChip({ id, name, rgba, active, onRgbChange, onAlphaChange, onSele
   </div>;
 }
 
-export function MeshEditorViewer({ meshes, visibleNames, document, selection, onSelect, onPieceContextMenu, onRevealPiece, onEditPieceId, onEditGroupShader, onUndo, onRedo, canUndo, canRedo, selectedTriangles, hiddenTriangles, onTriangleCommand, shaderBank, onAssignShader, assetsRoot, textureVersion = 0, onExportMaterials }: {
+export function MeshEditorViewer({ meshes, visibleNames, document, selection, onSelect, onPieceContextMenu, onRevealPiece, onEditPieceId, onEditGroupShader, onUndo, onRedo, canUndo, canRedo, selectedTriangles, hiddenTriangles, onTriangleCommand, shaderBank, onAssignShader, onTransformSelection, onLookNote, assetsRoot, textureVersion = 0, onExportMaterials }: {
   meshes: MeshGeometry[];
   visibleNames: Set<string>;
   document: PckDocument | null;
@@ -174,6 +203,10 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
   onTriangleCommand(command: TriangleCommand): void;
   shaderBank: { id: number; name: string }[] | null;
   onAssignShader(shaderId: number): void;
+  /** Writes a gizmo drag to the files; returns why nothing was written, or null. */
+  onTransformSelection(pieces: TransformRequest[]): string | null;
+  /** The Game look's texture note (loading, ASSETS not found, missing textures), shown in the status bar; "" when none. */
+  onLookNote(note: string): void;
   /** The game's ASSETS folder for the shown car, where the Game look finds shared textures; null when unknown. */
   assetsRoot: string | null;
   /** Bumped when the car's own textures change (Update atlas), so the Game look redraws them. */
@@ -196,6 +229,10 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
   const contextMenuRef = useRef(onPieceContextMenu);
   const revealRef = useRef(onRevealPiece);
   const commandRef = useRef(onTriangleCommand);
+  const transformRef = useRef(onTransformSelection);
+  // Menu hints show the current combos; redraw when they are changed in Help.
+  const [, setShortcutTick] = useState(0);
+  useEffect(() => subscribeShortcuts(() => setShortcutTick((value) => value + 1)), []);
   const selectedRef = useRef(selectedTriangles);
   const hiddenRef = useRef(hiddenTriangles);
   const [projection, setProjection] = useState<Projection>("perspective");
@@ -225,9 +262,28 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
   const [delimitShader, setDelimitShader] = useState(true);
   const [similarScope, setSimilarScope] = useState<SimilarScope>("part");
   const toolsRef = useRef({ tool, xray, delimitShader, similarScope });
+  // Transform gizmo over the selected triangles.
+  const [transformMode, setTransformMode] = useState<TransformMode>(() => { try { const value = localStorage.getItem(TRANSFORM_MODE_KEY); return value === "rotate" || value === "scale" ? value : "translate"; } catch { return "translate"; } });
+  const [orientation, setOrientation] = useState<GizmoOrientation>(() => { try { return localStorage.getItem(GIZMO_ORIENTATION_KEY) === "normal" ? "normal" : "global"; } catch { return "global"; } });
+  useEffect(() => { try { localStorage.setItem(TRANSFORM_MODE_KEY, transformMode); localStorage.setItem(GIZMO_ORIENTATION_KEY, orientation); } catch { /* storage unavailable */ } }, [transformMode, orientation]);
+  // The drag gizmo is optional: G / R / S follow the mouse without it. Off until turned on.
+  const [showGizmo, setShowGizmo] = useState(() => { try { return localStorage.getItem(GIZMO_SHOWN_KEY) === "true"; } catch { return false; } });
+  useEffect(() => { try { localStorage.setItem(GIZMO_SHOWN_KEY, String(showGizmo)); } catch { /* storage unavailable */ } }, [showGizmo]);
+  const modalRef = useRef<HTMLDivElement>(null);
+  // Detach: only what the file joins to the selection moves (src/mesh-transform.ts). Stretch: every
+  // corner at the same place moves too, so the neighbours stretch.
+  const [connectMode, setConnectMode] = useState<ConnectMode>(() => { try { return localStorage.getItem(CONNECT_MODE_KEY) === "stretch" ? "stretch" : "detach"; } catch { return "detach"; } });
+  useEffect(() => { try { localStorage.setItem(CONNECT_MODE_KEY, connectMode); } catch { /* storage unavailable */ } }, [connectMode]);
+  const connectModeRef = useRef(connectMode);
+  useEffect(() => { connectModeRef.current = connectMode; }, [connectMode]);
+  // G / R / S on a selection whose edge cuts a strip: asked first, then started.
+  const [edgePrompt, setEdgePrompt] = useState<TransformMode | null>(null);
+  const startModalRef = useRef<((mode: TransformMode) => void) | null>(null);
+  const pendingModalRef = useRef<TransformMode | null>(null);
+  const dragRef = useRef<TransformDrag | null>(null);
   useEffect(() => {
     documentRef.current = document; contextMenuRef.current = onPieceContextMenu; revealRef.current = onRevealPiece;
-    commandRef.current = onTriangleCommand; selectedRef.current = selectedTriangles; hiddenRef.current = hiddenTriangles;
+    commandRef.current = onTriangleCommand; transformRef.current = onTransformSelection; selectedRef.current = selectedTriangles; hiddenRef.current = hiddenTriangles;
     renderModeRef.current = renderMode; toolsRef.current = { tool, xray, delimitShader, similarScope };
   });
   const [colorOverrides, setColorOverrides] = useState<Map<number, Rgba>>(new Map());
@@ -369,7 +425,238 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     const selectionMaterial = new THREE.MeshBasicMaterial({ color: 0xff9a1f, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false, fog: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 });
     const pickMaterial = new THREE.ShaderMaterial({ vertexShader: PICK_VERTEX_SHADER, fragmentShader: PICK_FRAGMENT_SHADER, side: THREE.DoubleSide });
 
-    runtimeRef.current = { renderer, scene, perspectiveCamera, orthographicCamera, camera: perspectiveCamera, controls, modelGroup, grid, raycaster: new THREE.Raycaster(), edgesMaterial, selectionMaterial, pickMaterial, uvChecker };
+    const gizmoTarget = new THREE.Object3D(); scene.add(gizmoTarget);
+    const transformControls = new TransformControls(perspectiveCamera, renderer.domElement);
+    transformControls.attach(gizmoTarget);
+    scene.add(transformControls.getHelper());
+    /** Puts each dragged vertex where the gizmo's change since the drag began takes it, for display only. */
+    const previewDrag = (drag: TransformDrag, delta: THREE.Matrix4) => {
+      const point = new THREE.Vector3();
+      for (const piece of drag.pieces) {
+        const attribute = piece.object.geometry.getAttribute("position") as THREE.BufferAttribute;
+        const local = pieceMatrix(piece.object, delta);
+        piece.vertices.forEach((vertex, k) => {
+          point.set(piece.original[k * 3], piece.original[k * 3 + 1], piece.original[k * 3 + 2]).applyMatrix4(local);
+          attribute.setXYZ(vertex, point.x, point.y, point.z);
+        });
+        attribute.needsUpdate = true;
+        piece.object.geometry.computeBoundingSphere();
+      }
+    };
+    const dragDelta = (drag: TransformDrag) => { gizmoTarget.updateMatrixWorld(); return gizmoTarget.matrixWorld.clone().multiply(drag.start.clone().invert()); };
+    /** The selected triangles of every shown piece, with their welded vertices and where they are now. */
+    const collectDrag = (): TransformDrag | null => {
+      gizmoTarget.updateMatrixWorld();
+      const pieces: TransformDrag["pieces"] = [];
+      for (const [object, parsed] of objectsRef.current) {
+        const flags = flagsOf(selectedRef.current, parsed); if (!flags) continue;
+        const triangles: number[] = []; flags.forEach((flag, triangle) => { if (flag) triangles.push(triangle); });
+        const vertices = verticesToMove(parsed, triangles, connectModeRef.current);
+        const original = new Float32Array(vertices.length * 3);
+        vertices.forEach((vertex, k) => { original[k * 3] = parsed.positions[vertex * 3]; original[k * 3 + 1] = parsed.positions[vertex * 3 + 1]; original[k * 3 + 2] = parsed.positions[vertex * 3 + 2]; });
+        object.updateWorldMatrix(true, false);
+        pieces.push({ object: object as THREE.Mesh, parsed, triangles, vertices, original });
+      }
+      return pieces.length ? { start: gizmoTarget.matrixWorld.clone(), pieces } : null;
+    };
+    /** Writes a finished transform (world-space change since the start) to the files; puts the preview
+     *  back when nothing was written. */
+    const commitDrag = (drag: TransformDrag, delta: THREE.Matrix4) => {
+      const identity = delta.elements.every((value, k) => Math.abs(value - (k % 5 === 0 ? 1 : 0)) < 1e-9);
+      const restore = () => { previewDrag(drag, new THREE.Matrix4()); drag.start.decompose(gizmoTarget.position, gizmoTarget.quaternion, gizmoTarget.scale); gizmoTarget.updateMatrixWorld(); };
+      if (identity) { restore(); return; }
+      const failure = transformRef.current(drag.pieces.map(({ object, parsed, triangles }) => ({ meshName: parsed.name, triangles, matrix: Array.from(pieceMatrix(object, delta).elements), mode: connectModeRef.current })));
+      if (failure) restore();
+      gizmoTarget.scale.set(1, 1, 1);
+    };
+    transformControls.addEventListener("dragging-changed", (event) => {
+      controls.enabled = !event.value;
+      if (event.value) { dragRef.current = collectDrag(); return; }
+      const drag = dragRef.current; dragRef.current = null;
+      if (drag) commitDrag(drag, dragDelta(drag));
+    });
+
+    // G / R / S: the selection follows the mouse until a click (or Enter) confirms or Esc (or a right
+    // click) cancels. X / Y / Z lock it to that axis of the chosen orientation, Shift+X / Y / Z to the
+    // plane of the other two; the same key again unlocks. Ctrl snaps.
+    let modal: { mode: TransformMode; drag: TransformDrag; pivot: THREE.Vector3; basis: THREE.Quaternion; start: { x: number; y: number }; mouse: { x: number; y: number }; constraint: ModalConstraint; snap: boolean; angle: number; lastAngle: number; gizmoWasVisible: boolean } | null = null;
+    const constraintLines = new THREE.Group(); scene.add(constraintLines);
+    const rayAt = (clientX: number, clientY: number) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+      const caster = new THREE.Raycaster(); caster.setFromCamera(ndc, runtimeRef.current!.camera);
+      return caster.ray;
+    };
+    const screenOf = (point: THREE.Vector3) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const ndc = point.clone().project(runtimeRef.current!.camera);
+      return { x: rect.left + (ndc.x + 1) / 2 * rect.width, y: rect.top + (1 - ndc.y) / 2 * rect.height };
+    };
+    const axisOf = (basis: THREE.Quaternion, axis: number) => new THREE.Vector3(axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0).applyQuaternion(basis);
+    /** Where the mouse ray meets a plane through the pivot; null when it runs along the plane. */
+    const onPlane = (clientX: number, clientY: number, pivot: THREE.Vector3, normal: THREE.Vector3) => {
+      const ray = rayAt(clientX, clientY);
+      const denominator = ray.direction.dot(normal);
+      if (Math.abs(denominator) < 1e-6) return null;
+      const t = pivot.clone().sub(ray.origin).dot(normal) / denominator;
+      return ray.origin.clone().addScaledVector(ray.direction, t);
+    };
+    const viewDirection = () => runtimeRef.current!.camera.getWorldDirection(new THREE.Vector3());
+    /** The world-space change the mouse makes now, with what it amounts to for the readout. */
+    const modalDelta = (state: NonNullable<typeof modal>): { delta: THREE.Matrix4; readout: string } => {
+      const { pivot, basis, constraint, start, mouse, snap } = state;
+      const toPivot = new THREE.Matrix4().makeTranslation(pivot.x, pivot.y, pivot.z);
+      const fromPivot = new THREE.Matrix4().makeTranslation(-pivot.x, -pivot.y, -pivot.z);
+      const view = viewDirection();
+      if (state.mode === "translate") {
+        let move = new THREE.Vector3();
+        if (constraint && !constraint.plane) {
+          // Along the axis: through the plane that holds the axis and faces the camera most.
+          const axis = axisOf(basis, constraint.axis);
+          const normal = view.clone().sub(axis.clone().multiplyScalar(view.dot(axis)));
+          if (normal.lengthSq() > 1e-8) {
+            normal.normalize();
+            const a = onPlane(start.x, start.y, pivot, normal), b = onPlane(mouse.x, mouse.y, pivot, normal);
+            if (a && b) move = axis.clone().multiplyScalar(b.clone().sub(a).dot(axis));
+          }
+        } else {
+          const normal = constraint ? axisOf(basis, constraint.axis) : view.clone();
+          // A plane seen edge-on moves in the view plane instead, without the locked axis.
+          const usable = Math.abs(normal.dot(view)) > 0.05 ? normal : view.clone();
+          const a = onPlane(start.x, start.y, pivot, usable), b = onPlane(mouse.x, mouse.y, pivot, usable);
+          if (a && b) { move = b.clone().sub(a); if (constraint) move.addScaledVector(normal, -move.dot(normal)); }
+        }
+        const local = move.clone().applyQuaternion(basis.clone().invert());
+        if (snap) local.set(Math.round(local.x / TRANSLATION_SNAP) * TRANSLATION_SNAP, Math.round(local.y / TRANSLATION_SNAP) * TRANSLATION_SNAP, Math.round(local.z / TRANSLATION_SNAP) * TRANSLATION_SNAP);
+        move = local.clone().applyQuaternion(basis);
+        const shown = constraint && !constraint.plane ? `${AXIS_NAMES[constraint.axis]} ${local.getComponent(constraint.axis).toFixed(4)} m` : `${local.x.toFixed(4)}, ${local.y.toFixed(4)}, ${local.z.toFixed(4)} m`;
+        return { delta: new THREE.Matrix4().makeTranslation(move.x, move.y, move.z), readout: shown };
+      }
+      const centre = screenOf(pivot);
+      if (state.mode === "rotate") {
+        let angle = state.angle;
+        if (snap) angle = Math.round(angle / ROTATION_SNAP) * ROTATION_SNAP;
+        // Turning the mouse counterclockwise on screen turns the selection counterclockwise as seen.
+        const towardViewer = view.clone().negate();
+        let axis = towardViewer;
+        if (constraint) { axis = axisOf(basis, constraint.axis); if (axis.dot(towardViewer) < 0) axis.negate(); }
+        const rotation = new THREE.Matrix4().makeRotationAxis(axis.normalize(), angle);
+        const degrees = THREE.MathUtils.radToDeg(constraint && axisOf(basis, constraint.axis).dot(towardViewer) < 0 ? -angle : angle);
+        return { delta: toPivot.multiply(rotation).multiply(fromPivot), readout: `${constraint ? `${AXIS_NAMES[constraint.axis]} ` : ""}${degrees.toFixed(1)}°` };
+      }
+      const startDistance = Math.max(Math.hypot(start.x - centre.x, start.y - centre.y), 8);
+      let factor = Math.hypot(mouse.x - centre.x, mouse.y - centre.y) / startDistance;
+      if (snap) factor = Math.max(SCALE_SNAP, Math.round(factor / SCALE_SNAP) * SCALE_SNAP);
+      factor = Math.max(factor, 1e-3);
+      // Uniform, along one axis, or across the plane of the other two.
+      const linear = new THREE.Matrix4();
+      if (!constraint) linear.makeScale(factor, factor, factor);
+      else {
+        const axis = axisOf(basis, constraint.axis);
+        const along = constraint.plane ? 1 : factor, across = constraint.plane ? factor : 1;
+        const e = [0, 1, 2].flatMap((row) => [0, 1, 2].map((column) => (row === column ? across : 0) + (along - across) * axis.getComponent(row) * axis.getComponent(column)));
+        linear.set(e[0], e[1], e[2], 0, e[3], e[4], e[5], 0, e[6], e[7], e[8], 0, 0, 0, 0, 1);
+      }
+      return { delta: toPivot.multiply(linear).multiply(fromPivot), readout: `${constraint ? `${constraint.plane ? "Shift+" : ""}${AXIS_NAMES[constraint.axis]} ` : ""}× ${factor.toFixed(3)}` };
+    };
+    const drawConstraint = (state: NonNullable<typeof modal>) => {
+      for (const line of [...constraintLines.children]) { constraintLines.remove(line); (line as THREE.Line).geometry.dispose(); ((line as THREE.Line).material as THREE.Material).dispose(); }
+      if (!state.constraint) return;
+      const axes = state.constraint.plane ? [0, 1, 2].filter((axis) => axis !== state.constraint!.axis) : [state.constraint.axis];
+      for (const axis of axes) {
+        const direction = axisOf(state.basis, axis).multiplyScalar(50);
+        const geometry = new THREE.BufferGeometry().setFromPoints([state.pivot.clone().sub(direction), state.pivot.clone().add(direction)]);
+        const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: AXIS_COLORS[axis], depthTest: false, transparent: true, fog: false }));
+        line.renderOrder = 5;
+        constraintLines.add(line);
+      }
+    };
+    const updateModal = () => {
+      if (!modal) return;
+      const { delta, readout } = modalDelta(modal);
+      previewDrag(modal.drag, delta);
+      const panel = modalRef.current;
+      if (panel) {
+        panel.hidden = false;
+        const name = modal.mode === "translate" ? "Move" : modal.mode === "rotate" ? "Rotate" : "Scale";
+        panel.firstElementChild!.textContent = `${tr(name)} · ${readout}`;
+      }
+    };
+    const endModal = (confirm: boolean) => {
+      const state = modal; if (!state) return;
+      modal = null;
+      controls.enabled = true;
+      drawConstraint({ ...state, constraint: null });
+      if (modalRef.current) modalRef.current.hidden = true;
+      transformControls.getHelper().visible = state.gizmoWasVisible;
+      if (confirm) commitDrag(state.drag, modalDelta(state).delta);
+      else previewDrag(state.drag, new THREE.Matrix4());
+    };
+    const startModal = (mode: TransformMode) => {
+      if (modal) { modal.mode = mode; modal.start = { ...modal.mouse }; modal.angle = 0; modal.lastAngle = 0; updateModal(); return; }
+      if (transformControls.dragging) return;
+      const drag = collectDrag(); if (!drag) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      const inside = hover && hover.x >= rect.left && hover.x <= rect.right && hover.y >= rect.top && hover.y <= rect.bottom;
+      const mouse = inside ? { ...hover! } : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      modal = { mode, drag, pivot: gizmoTarget.position.clone(), basis: gizmoTarget.quaternion.clone(), start: { ...mouse }, mouse, constraint: null, snap: false, angle: 0, lastAngle: 0, gizmoWasVisible: transformControls.getHelper().visible };
+      controls.enabled = false;
+      transformControls.getHelper().visible = false;
+      updateModal();
+    };
+    startModalRef.current = startModal;
+    /** Starts G / R / S, or first asks what to do when the selection's edge cuts a strip. */
+    const requestModal = (mode: TransformMode) => {
+      if (!modal && connectModeRef.current === "detach" && edgeRef.current.cut > 0) { setEdgePrompt(mode); return; }
+      startModal(mode);
+    };
+    const modalPointerMove = (event: PointerEvent) => {
+      if (!modal) return;
+      modal.mouse = { x: event.clientX, y: event.clientY };
+      modal.snap = event.ctrlKey || event.metaKey;
+      // The angle around the pivot on screen, accumulated so it can pass half a turn.
+      const centre = screenOf(modal.pivot);
+      const at = (point: { x: number; y: number }) => Math.atan2(-(point.y - centre.y), point.x - centre.x);
+      let step = at(modal.mouse) - at(modal.start) - modal.lastAngle;
+      step -= Math.round(step / (Math.PI * 2)) * Math.PI * 2;
+      modal.lastAngle += step; modal.angle = modal.lastAngle;
+      updateModal();
+    };
+    let swallowClick = false;
+    const modalPointerDown = (event: PointerEvent) => {
+      if (!modal) return;
+      event.preventDefault(); event.stopPropagation();
+      swallowClick = true;
+      endModal(event.button === 0);
+    };
+    const modalKey = (event: KeyboardEvent) => {
+      if (!modal) return;
+      if (event.key === "Control" || event.key === "Meta") { modal.snap = event.type === "keydown"; updateModal(); return; }
+      if (event.type !== "keydown" || ["Shift", "Alt", "AltGraph"].includes(event.key)) return;
+      // Everything else stops here, so Undo or a selection key can't run in the middle of a transform.
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (event.key === "Escape") { endModal(false); return; }
+      if (event.key === "Enter") { endModal(true); return; }
+      const axis = ["KeyX", "KeyY", "KeyZ"].indexOf(event.code);
+      if (axis >= 0) {
+        const plane = event.shiftKey && modal.mode !== "rotate";
+        const same = modal.constraint && modal.constraint.axis === axis && modal.constraint.plane === plane;
+        modal.constraint = same ? null : { axis: axis as 0 | 1 | 2, plane };
+        drawConstraint(modal); updateModal(); return;
+      }
+      if (shortcutMatches("meshes.move", event)) startModal("translate");
+      else if (shortcutMatches("meshes.rotate", event)) startModal("rotate");
+      else if (shortcutMatches("meshes.scale", event)) startModal("scale");
+    };
+    window.addEventListener("pointermove", modalPointerMove);
+    window.addEventListener("pointerdown", modalPointerDown, { capture: true });
+    window.addEventListener("keydown", modalKey, { capture: true });
+    window.addEventListener("keyup", modalKey, { capture: true });
+    transformControls.addEventListener("objectChange", () => { const drag = dragRef.current; if (drag) previewDrag(drag, dragDelta(drag)); });
+    // A press on the gizmo isn't a click on the model: it neither picks, nor clears, nor starts a box.
+    let gizmoPress = false;
+
+    runtimeRef.current = { renderer, scene, perspectiveCamera, orthographicCamera, camera: perspectiveCamera, controls, modelGroup, grid, raycaster: new THREE.Raycaster(), edgesMaterial, selectionMaterial, pickMaterial, uvChecker, transformControls, gizmoTarget };
     const unregisterDiagnostics = registerDiagnosticViewer("Meshes", renderer, () => runtimeRef.current?.camera ?? perspectiveCamera, modelGroup);
     const resize = () => {
       const width = Math.max(host.clientWidth, 1); const height = Math.max(host.clientHeight, 1);
@@ -416,6 +703,8 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     const moved = (start: { x: number; y: number } | null, event: MouseEvent) => start !== null && Math.hypot(event.clientX - start.x, event.clientY - start.y) > DRAG_THRESHOLD;
     const handleClick = (event: MouseEvent) => {
       const start = leftDown; leftDown = null;
+      if (swallowClick) { swallowClick = false; return; }
+      if (gizmoPress) { gizmoPress = false; return; }
       if (moved(start, event)) return;
       // With the brush a press already painted its circle; the click that follows must not replace it.
       if (toolsRef.current.tool === "brush") return;
@@ -427,6 +716,7 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     const handleDoubleClick = (event: MouseEvent) => { const hit = pickAt(event); if (hit) revealRef.current(hit.parsed.name); };
     const handleContextMenu = (event: MouseEvent) => {
       event.preventDefault();
+      if (swallowClick) { swallowClick = false; rightDown = null; return; }
       const start = rightDown; rightDown = null;
       if (moved(start, event)) return;
       const hit = pickAt(event);
@@ -474,6 +764,9 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
       if (fresh.size) commandRef.current({ kind: "box", hits: fresh, mode: stroke.mode, stroke: stroke.id });
     };
     const handlePointerDown = (event: PointerEvent) => {
+      // TransformControls handles its own press first (its listener was added before this one).
+      gizmoPress = event.button === 0 && transformControls.enabled && (transformControls.dragging || transformControls.axis !== null);
+      if (gizmoPress) return;
       if (event.button === 0) leftDown = { x: event.clientX, y: event.clientY };
       if (event.button === 2) rightDown = { x: event.clientX, y: event.clientY };
       if (event.button !== 0) return;
@@ -616,26 +909,30 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
       const target = event.target as HTMLElement | null;
       if (target && (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
       const run = (command: TriangleCommand) => { event.preventDefault(); commandRef.current(command); };
-      const ctrl = event.ctrlKey || event.metaKey;
       const { delimitShader: delimit, similarScope: scope } = toolsRef.current;
       if (event.key === "Escape") {
         if (box) { box = null; drawMarquee(); } else if (stroke) stroke = null; else setTool("none");
         return;
       }
-      // event.code, not event.key: Alt and Shift change the character the key types.
-      if (ctrl) {
-        if (event.code === "KeyI") run({ kind: "invert" });
-        else if (event.code === "KeyL") run({ kind: "grow", delimitShader: delimit });
-        return;
-      }
-      if (event.code === "KeyA") run(event.altKey ? { kind: "clear" } : { kind: "all" });
-      else if (event.code === "KeyH") run(event.altKey ? { kind: "reveal" } : event.shiftKey ? { kind: "isolate" } : { kind: "hide" });
-      else if (event.code === "KeyG" && event.shiftKey && !event.altKey) run({ kind: "similar", scope });
-      else if (event.code === "KeyB" && !event.altKey && !event.shiftKey && !event.repeat) { event.preventDefault(); setTool((current) => current === "box" ? "none" : "box"); }
-      else if (event.code === "KeyC" && !event.altKey && !event.shiftKey && !event.repeat) { event.preventDefault(); setTool((current) => current === "brush" ? "none" : "brush"); }
-      else if (event.code === "KeyL" && !event.altKey && hover) {
+      if (event.repeat && !event.ctrlKey) return;
+      if (shortcutMatches("meshes.invert", event)) run({ kind: "invert" });
+      else if (shortcutMatches("meshes.grow", event)) run({ kind: "grow", delimitShader: delimit });
+      else if (shortcutMatches("meshes.move", event)) { event.preventDefault(); requestModal("translate"); }
+      else if (shortcutMatches("meshes.rotate", event)) { event.preventDefault(); requestModal("rotate"); }
+      else if (shortcutMatches("meshes.scale", event)) { event.preventDefault(); requestModal("scale"); }
+      else if (shortcutMatches("meshes.selectAll", event)) run({ kind: "all" });
+      else if (shortcutMatches("meshes.selectNone", event)) run({ kind: "clear" });
+      else if (shortcutMatches("meshes.hide", event)) run({ kind: "hide" });
+      else if (shortcutMatches("meshes.isolate", event)) run({ kind: "isolate" });
+      else if (shortcutMatches("meshes.reveal", event)) run({ kind: "reveal" });
+      // Blender's local view: isolate the selection, and the same key brings everything back.
+      else if (shortcutMatches("meshes.localView", event)) run(hiddenRef.current.size ? { kind: "reveal" } : { kind: "isolate" });
+      else if (shortcutMatches("meshes.sameShader", event)) run({ kind: "similar", scope });
+      else if (shortcutMatches("meshes.box", event)) { event.preventDefault(); setTool((current) => current === "box" ? "none" : "box"); }
+      else if (shortcutMatches("meshes.brush", event)) { event.preventDefault(); setTool((current) => current === "brush" ? "none" : "brush"); }
+      else if ((shortcutMatches("meshes.linked", event) || shortcutMatches("meshes.unlinked", event)) && hover) {
         const hit = hitAt(hover.x, hover.y);
-        if (hit) run({ kind: "linked", meshName: hit.parsed.name, triangle: hit.triangle, deselect: event.shiftKey, delimitShader: delimit });
+        if (hit) run({ kind: "linked", meshName: hit.parsed.name, triangle: hit.triangle, deselect: shortcutMatches("meshes.unlinked", event), delimitShader: delimit });
       }
     };
     renderer.domElement.addEventListener("click", handleClick);
@@ -647,6 +944,14 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     window.addEventListener("wheel", handleWheel, { capture: true, passive: false });
     renderer.domElement.addEventListener("contextmenu", handleContextMenu);
     window.addEventListener("keydown", handleKeyDown);
+    const handleSnapKey = (event: KeyboardEvent) => {
+      if (event.key !== "Shift") return;
+      const on = event.type === "keydown";
+      transformControls.setRotationSnap(on ? ROTATION_SNAP : null);
+      transformControls.setTranslationSnap(on ? TRANSLATION_SNAP : null);
+      transformControls.setScaleSnap(on ? SCALE_SNAP : null);
+    };
+    window.addEventListener("keydown", handleSnapKey); window.addEventListener("keyup", handleSnapKey);
 
     let frame = 0;
     const render = () => {
@@ -668,6 +973,12 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
       window.removeEventListener("wheel", handleWheel, { capture: true });
       renderer.domElement.removeEventListener("contextmenu", handleContextMenu);
       window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", handleSnapKey); window.removeEventListener("keyup", handleSnapKey);
+      window.removeEventListener("pointermove", modalPointerMove);
+      window.removeEventListener("pointerdown", modalPointerDown, { capture: true });
+      window.removeEventListener("keydown", modalKey, { capture: true });
+      window.removeEventListener("keyup", modalKey, { capture: true });
+      transformControls.detach(); transformControls.dispose();
       for (const child of modelGroup.children) disposePieceObject(child as THREE.Mesh);
       clearPieceMaps();
       edgesMaterial.dispose(); selectionMaterial.dispose(); pickMaterial.dispose(); uvChecker.dispose();
@@ -693,6 +1004,7 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     nextCamera.lookAt(target);
     runtime.camera = nextCamera;
     runtime.controls.object = nextCamera;
+    runtime.transformControls.camera = nextCamera;
     runtime.controls.update();
   }, [projection]);
 
@@ -706,7 +1018,8 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     clearPieceMaps();
     for (const parsed of visible) {
       const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute("position", new THREE.BufferAttribute(parsed.positions, 3));
+      // A copy: a gizmo drag moves these in place to preview, and parsed.positions is the piece as stored.
+      geometry.setAttribute("position", new THREE.BufferAttribute(parsed.positions.slice(), 3));
       geometry.setAttribute("normal", new THREE.BufferAttribute(parsed.normals, 3));
       const colors = new Float32Array(parsed.vertexShaderIds.length * 4);
       for (let i = 0; i < parsed.vertexShaderIds.length; i += 1) {
@@ -751,6 +1064,97 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     for (const [object, parsed] of objectsRef.current) applySelection(object as THREE.Mesh, parsed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTriangles, hiddenTriangles]);
+
+  // The gizmo sits on the middle of the selected triangles' bounds, turned to the orientation chosen,
+  // and only shows while something is selected.
+  useEffect(() => {
+    const runtime = runtimeRef.current; if (!runtime) return;
+    const { transformControls, gizmoTarget } = runtime;
+    transformControls.mode = transformMode;
+    // Scale always runs along the gizmo's own axes; the target's turn is what makes them global or normal.
+    transformControls.space = orientation === "normal" ? "local" : "world";
+    if (transformControls.dragging) return;
+    const box = new THREE.Box3();
+    const normal = new THREE.Vector3();
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    for (const [object, parsed] of objectsRef.current) {
+      const flags = flagsOf(selectedTriangles, parsed); if (!flags) continue;
+      object.updateWorldMatrix(true, false);
+      const p = parsed.positions;
+      flags.forEach((flag, triangle) => {
+        if (!flag) return;
+        const [i, j, k] = [parsed.indices[triangle * 3] * 3, parsed.indices[triangle * 3 + 1] * 3, parsed.indices[triangle * 3 + 2] * 3];
+        a.set(p[i], p[i + 1], p[i + 2]).applyMatrix4(object.matrixWorld);
+        b.set(p[j], p[j + 1], p[j + 2]).applyMatrix4(object.matrixWorld);
+        c.set(p[k], p[k + 1], p[k + 2]).applyMatrix4(object.matrixWorld);
+        box.expandByPoint(a); box.expandByPoint(b); box.expandByPoint(c);
+        // Area-weighted: the cross product's length is twice the triangle's area.
+        normal.add(b.clone().sub(a).cross(c.clone().sub(a)));
+      });
+    }
+    const active = !box.isEmpty() && showGizmo;
+    transformControls.enabled = active;
+    transformControls.getHelper().visible = active;
+    if (box.isEmpty()) return;
+    box.getCenter(gizmoTarget.position);
+    gizmoTarget.scale.set(1, 1, 1);
+    gizmoTarget.quaternion.identity();
+    if (orientation === "normal" && normal.lengthSq() > 1e-20) {
+      const z = normal.normalize();
+      const x = new THREE.Vector3(0, 1, 0).cross(z);
+      if (x.lengthSq() < 1e-6) x.set(1, 0, 0).cross(z);
+      x.normalize();
+      const y = z.clone().cross(x);
+      gizmoTarget.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+    }
+    gizmoTarget.updateMatrixWorld();
+  }, [selectedTriangles, hiddenTriangles, visible, document, transformMode, orientation, showGizmo]);
+
+  /** Detach: how many unselected triangles share stored vertices with the selection (its edge cuts
+   *  a strip), and the triangles that would grow it to whole strips. */
+  const edge = useMemo(() => {
+    let cut = 0, added = 0;
+    const hits = new Map<string, number[]>();
+    if (connectMode !== "detach") return { cut, added, hits };
+    for (const mesh of visible) {
+      const flags = flagsOf(selectedTriangles, mesh); if (!flags) continue;
+      const triangles: number[] = []; flags.forEach((flag, triangle) => { if (flag) triangles.push(triangle); });
+      const plan = planMove(mesh, triangles, "detach");
+      if (!plan.cut) continue;
+      cut += plan.cut;
+      const extra = plan.expanded.filter((triangle) => !flags[triangle]);
+      added += extra.length;
+      if (extra.length) hits.set(mesh.name, extra);
+    }
+    return { cut, added, hits };
+  }, [connectMode, selectedTriangles, visible]);
+  const edgeRef = useRef(edge);
+  useEffect(() => { edgeRef.current = edge; }, [edge]);
+  const expandToStrips = useCallback(() => { if (edge.hits.size) onTriangleCommand({ kind: "box", hits: edge.hits, mode: "add" }); }, [edge, onTriangleCommand]);
+  const answerEdgePrompt = useCallback((choice: "expand" | "anyway" | "cancel") => {
+    const mode = edgePrompt; setEdgePrompt(null);
+    if (!mode || choice === "cancel") return;
+    if (choice === "anyway" || !edge.hits.size) { startModalRef.current?.(mode); return; }
+    // Starts once the grown selection is in place (the effect below), so the move takes all of it.
+    pendingModalRef.current = mode;
+    expandToStrips();
+  }, [edge, edgePrompt, expandToStrips]);
+  useEffect(() => {
+    const mode = pendingModalRef.current; if (!mode) return;
+    pendingModalRef.current = null;
+    startModalRef.current?.(mode);
+  }, [selectedTriangles]);
+  useEffect(() => {
+    if (!edgePrompt) return;
+    const key = (event: KeyboardEvent) => {
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (event.key === "Escape") answerEdgePrompt("cancel");
+      else if (event.key === "Enter") answerEdgePrompt("anyway");
+      else if (event.code === "KeyE") answerEdgePrompt("expand");
+    };
+    window.addEventListener("keydown", key, { capture: true });
+    return () => window.removeEventListener("keydown", key, { capture: true });
+  }, [answerEdgePrompt, edgePrompt]);
 
   useEffect(() => {
     const runtime = runtimeRef.current; if (!runtime) return;
@@ -797,6 +1201,9 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
     for (const object of objectsRef.current.keys()) (object as THREE.Mesh).material = materials ?? object.userData.baseMaterial;
   }, [game.materials]);
   useEffect(() => { saveGamePaint(paint); }, [paint]);
+  const lookNote = shownLook !== "game" ? "" : game.loading ? "Loading textures…" : !assetsRoot ? "ASSETS folder not found above this car: only its own textures are shown" : game.missing.length ? `Missing shared textures: ${game.missing.join(", ")}` : "";
+  useEffect(() => { onLookNote(lookNote); }, [lookNote, onLookNote]);
+  useEffect(() => () => onLookNote(""), [onLookNote]);
   /** Triangles per shader in the visible pieces, for the Materials list. */
   const materialCounts = useMemo(() => {
     const counts = new Map<number, number>();
@@ -850,23 +1257,25 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
         <button className={xray ? "active" : ""} onClick={() => setXray((current) => !current)} title={tr("X-ray: the box and the brush also take the triangles behind others, not only what you see")}>{tr("X-ray")}</button>
         <i />
         <ToolMenu label={tr("Selection")}>
-          <ToolMenuItem hint="A" title={tr("Select every visible triangle (A)")} onClick={() => onTriangleCommand({ kind: "all" })}>{tr("All")}</ToolMenuItem>
-          <ToolMenuItem hint="Alt+A" title={tr("Clear the selection (Alt+A)")} onClick={() => onTriangleCommand({ kind: "clear" })}>{tr("None")}</ToolMenuItem>
-          <ToolMenuItem hint="Ctrl+I" title={tr("Invert the selection among the visible triangles (Ctrl+I)")} onClick={() => onTriangleCommand({ kind: "invert" })}>{tr("Invert")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.selectAll")} title={tr("Select every visible triangle (A)")} onClick={() => onTriangleCommand({ kind: "all" })}>{tr("All")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.selectNone")} title={tr("Clear the selection (Alt+A)")} onClick={() => onTriangleCommand({ kind: "clear" })}>{tr("None")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.invert")} title={tr("Invert the selection among the visible triangles (Ctrl+I)")} onClick={() => onTriangleCommand({ kind: "invert" })}>{tr("Invert")}</ToolMenuItem>
+          <ToolMenuItem disabled={!edge.cut} title={edge.cut ? tr("Add the rest of those strips to the selection, so it comes loose cleanly") : tr("The selection already comes loose cleanly: its edge cuts no strip")} onClick={expandToStrips}>{edge.cut ? <Tx t="Expand to whole strips (+{0})" v={[edge.added.toLocaleString()]} /> : tr("Expand to whole strips")}</ToolMenuItem>
         </ToolMenu>
         <ToolMenu label={tr("Linked")}>
-          <ToolMenuItem hint="Ctrl+L" title={tr("Grow the selection to the triangles connected to it by the geometry (Ctrl+L). L selects the connected triangles under the cursor, Shift+L deselects them.")} onClick={() => onTriangleCommand({ kind: "grow", delimitShader })}>{tr("Select linked")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.grow")} title={tr("Grow the selection to the triangles connected to it by the geometry (Ctrl+L). L selects the connected triangles under the cursor, Shift+L deselects them.")} onClick={() => onTriangleCommand({ kind: "grow", delimitShader })}>{tr("Select linked")}</ToolMenuItem>
           <ToolMenuItem keepOpen checked={delimitShader} title={tr("Linked stops where the shader changes, so it only takes the connected patch of the same shader. Off: it follows the geometry across every shader.")} onClick={() => setDelimitShader((current) => !current)}>{tr("Stop at shader")}</ToolMenuItem>
         </ToolMenu>
         <ToolMenu label={tr("Same shader")}>
-          <ToolMenuItem hint="Shift+G" title={tr("Select every triangle with the same shader as the selection, connected or not (Shift+G)")} onClick={() => onTriangleCommand({ kind: "similar", scope: similarScope })}>{tr("Select same shader")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.sameShader")} title={tr("Select every triangle with the same shader as the selection, connected or not (Shift+G)")} onClick={() => onTriangleCommand({ kind: "similar", scope: similarScope })}>{tr("Select same shader")}</ToolMenuItem>
           <ToolMenuItem keepOpen checked={similarScope === "part"} title={tr("Same shader looks only in the parts that already have something selected")} onClick={() => setSimilarScope("part")}>{tr("This part")}</ToolMenuItem>
           <ToolMenuItem keepOpen checked={similarScope === "all"} title={tr("Same shader looks in every visible part")} onClick={() => setSimilarScope("all")}>{tr("All parts")}</ToolMenuItem>
         </ToolMenu>
         <ToolMenu label={tr("Visibility")}>
-          <ToolMenuItem hint="H" title={tr("Hide the selected triangles (H). View only — the file doesn't change.")} onClick={() => onTriangleCommand({ kind: "hide" })}>{tr("Hide")}</ToolMenuItem>
-          <ToolMenuItem hint="Shift+H" title={tr("Hide everything except the selection (Shift+H)")} onClick={() => onTriangleCommand({ kind: "isolate" })}>{tr("Isolate")}</ToolMenuItem>
-          <ToolMenuItem hint="Alt+H" title={tr("Show every hidden triangle again (Alt+H)")} onClick={() => onTriangleCommand({ kind: "reveal" })}>{tr("Reveal")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.hide")} title={tr("Hide the selected triangles (H). View only — the file doesn't change.")} onClick={() => onTriangleCommand({ kind: "hide" })}>{tr("Hide")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.isolate")} title={tr("Hide everything except the selection (Shift+H)")} onClick={() => onTriangleCommand({ kind: "isolate" })}>{tr("Isolate")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.localView")} title={tr("Isolate the selection; the same key shows everything again")} onClick={() => onTriangleCommand(hiddenTriangles.size ? { kind: "reveal" } : { kind: "isolate" })}>{tr("Isolate / show all")}</ToolMenuItem>
+          <ToolMenuItem hint={shortcutLabel("meshes.reveal")} title={tr("Show every hidden triangle again (Alt+H)")} onClick={() => onTriangleCommand({ kind: "reveal" })}>{tr("Reveal")}</ToolMenuItem>
         </ToolMenu>
         <i />
         <ToolMenu wide label={tr("Materials")} title={tr("Every shader of this car. Click or right-click one to select its triangles.")}>
@@ -884,6 +1293,19 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
         {/* The one control here that changes the file, set apart at the end. */}
         <AssignShaderMenu bank={shaderBank} used={selectedPartShaders} selectedCount={selectedCount} getColor={getColor} onPick={onAssignShader} />
       </div>
+      <div className="mesh-toolbar-row transform-tools">
+        <span className="mesh-toolbar-label">{tr("TRANSFORM")}</span>
+        {(Object.keys(TRANSFORM_LABELS) as TransformMode[]).map((mode) => <button key={mode} className={showGizmo && transformMode === mode ? "active" : ""} onClick={() => { setTransformMode(mode); setShowGizmo(true); }} title={tr(mode === "translate" ? "Show the move gizmo on the selection. Shift snaps to 1 cm steps. To move with the mouse instead, press G." : mode === "rotate" ? "Show the rotate gizmo on the selection. Shift snaps to 15 degree steps. To rotate with the mouse instead, press R." : "Show the scale gizmo on the selection. Shift snaps to 10% steps. To scale with the mouse instead, press S.")}>{tr(TRANSFORM_LABELS[mode])}</button>)}
+        <ToolMenu label={`${tr("Orientation")}: ${tr(orientation === "normal" ? "Normal" : "Global")}`} title={tr("Which way the gizmo's axes point")}>
+          <ToolMenuItem checked={orientation === "global"} title={tr("The world axes")} onClick={() => setOrientation("global")}>{tr("Global")}</ToolMenuItem>
+          <ToolMenuItem checked={orientation === "normal"} title={tr("Z along the average normal of the selected triangles")} onClick={() => setOrientation("normal")}>{tr("Normal")}</ToolMenuItem>
+        </ToolMenu>
+        <ToolMenu label={`${tr("Connected")}: ${tr(connectMode === "detach" ? "Detach" : "Stretch")}`} title={tr("What moves with the selection")}>
+          <ToolMenuItem checked={connectMode === "detach"} title={tr("Only the selection moves; its neighbours stay where they are. Free and in place unless the selection's edge cuts a strip of the file.")} onClick={() => setConnectMode("detach")}>{tr("Detach")}</ToolMenuItem>
+          <ToolMenuItem checked={connectMode === "stretch"} title={tr("Every corner at the same place moves too, so the triangles around the selection stretch to follow it")} onClick={() => setConnectMode("stretch")}>{tr("Stretch")}</ToolMenuItem>
+        </ToolMenu>
+        <label className="toolbar-check" title={tr("Show the gizmo on the selected triangles")}><input type="checkbox" checked={showGizmo} onChange={(event) => setShowGizmo(event.target.checked)} />{tr("Gizmo")}</label>
+      </div>
       {shownLook === "game" && <div className="mesh-toolbar-row game-look-tools">
         <span className="mesh-toolbar-label">{tr("LOOK")}</span>
         <label className="game-paint" title={tr("Car paint color. The game sets it in the garage; it isn't stored in the PCK.")}>{tr("Paint")}<input type="color" value={paint} onChange={(event) => setPaint(event.target.value)} /></label>
@@ -898,13 +1320,18 @@ export function MeshEditorViewer({ meshes, visibleNames, document, selection, on
             {choice.options.map((option, index) => <ToolMenuItem key={option} checked={current === index} onClick={() => setComposite((values) => ({ ...values, [selector]: index }))}>{tr(option)}</ToolMenuItem>)}
           </ToolMenu>;
         })}
-        <span className="game-look-note">{game.loading ? tr("Loading textures…") : !assetsRoot ? tr("ASSETS folder not found above this car: only its own textures are shown") : game.missing.length ? tr("Missing shared textures:") + " " + game.missing.join(", ") : ""}</span>
       </div>}
     </div>
     {materialMenu && <ContextMenu menu={materialMenu} onClose={closeMaterialMenu} />}
     <div className={`viewer-stage ${tool !== "none" ? "select-tool" : ""}`} ref={hostRef}>
       <div className="selection-marquee" ref={marqueeRef} hidden />
       <div className="selection-brush" ref={brushRef} hidden />
+      {edgePrompt && <div className="edge-prompt">
+        <strong>{tr("The selection's edge cuts a strip")}</strong>
+        <p><Tx t="{0} triangles outside the selection share vertices with it in the file, so they would stretch. Growing the selection by {1} triangles to the end of those strips lets it come loose cleanly, in place." v={[edge.cut.toLocaleString(), edge.added.toLocaleString()]} /></p>
+        <div><button type="button" className="primary" onClick={() => answerEdgePrompt("expand")}>{tr("Expand and continue (E)")}</button><button type="button" onClick={() => answerEdgePrompt("anyway")}>{tr("Move anyway (Enter)")}</button><button type="button" onClick={() => answerEdgePrompt("cancel")}>{tr("Cancel (Esc)")}</button></div>
+      </div>}
+      <div className="transform-modal" ref={modalRef} hidden><strong /><span>{tr("X / Y / Z: lock to an axis · Shift+X / Y / Z: lock to a plane · Ctrl: snap · Click or Enter: confirm · Esc or right click: cancel")}</span></div>
       {!visible.length && <div className="viewer-empty"><span>3D</span><strong>{tr("No visible geometry")}</strong><p>{tr("Show some parts in the pieces list to see them colored by shader here.")}</p></div>}
       <div className="viewer-stats"><span><Tx t="{0} parts" v={[visible.length]} /></span><span><Tx t="{0} tris" v={[visibleTriangleCount.toLocaleString()]} /></span><span><Tx t="{0} shaders" v={[shaderLegend.length]} /></span>{selectedCount > 0 && <span className="stat-selected"><Tx t="{0} selected in {1} parts" v={[selectedCount.toLocaleString(), selectedPieces]} /></span>}{hiddenCount > 0 && <span className="stat-hidden"><Tx t="{0} hidden" v={[hiddenCount.toLocaleString()]} /></span>}</div>
       <div className="shader-legend">{shaderLegend.map((id) => <ShaderChip key={id} id={id} name={shaderBank?.[id]?.name ?? ""} rgba={getColor(id)} active={selection?.shaderId === id} onRgbChange={(value) => setShaderRgb(id, value)} onAlphaChange={(value) => setShaderAlpha(id, value)} onSelectTriangles={(deselect) => onTriangleCommand({ kind: "shader", shaderId: id, deselect })} onOpenMenu={(x, y) => openMaterialMenu(id, x, y)} />)}</div>

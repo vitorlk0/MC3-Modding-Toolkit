@@ -9,6 +9,7 @@ import { anchorWorldQuaternion, applyAnchorRotation, localRotationFor } from "./
 import type { PpfGeometry, PpfKind } from "../src/ppf";
 import { registerDiagnosticViewer } from "./diagnostics";
 import { ToolMenu, ToolMenuItem } from "./tool-menu";
+import { shortcutMatches } from "./shortcuts";
 import { loadGamePaint, NO_LIGHTS, useGameMaterials, writeShaderGroups } from "./game-look";
 
 type ActiveCamera = THREE.PerspectiveCamera | THREE.OrthographicCamera;
@@ -514,8 +515,9 @@ export function MeshViewer({ document, selected, multiSelected, meshes, visibleA
       const target = event.target as HTMLElement | null;
       if (target && /^(input|textarea|select)$/i.test(target.tagName)) return;
       const shop = latestRef.current.cameraEdit; if (!shop) return;
-      if (event.code === "Numpad0" || (event.key === "Escape" && shop.lookThrough)) { event.preventDefault(); shop.onToggleLookThrough(); }
-      else if (!event.ctrlKey && !event.altKey && !event.metaKey && (event.code === "KeyC" || event.code === "KeyT")) shop.onSelectHandle(event.code === "KeyC" ? "camera" : "target");
+      if (shortcutMatches("anchors.lookThrough", event) || (event.key === "Escape" && shop.lookThrough)) { event.preventDefault(); shop.onToggleLookThrough(); }
+      else if (shortcutMatches("anchors.cameraHandle", event)) shop.onSelectHandle("camera");
+      else if (shortcutMatches("anchors.targetHandle", event)) shop.onSelectHandle("target");
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
@@ -555,14 +557,13 @@ export function MeshViewer({ document, selected, multiSelected, meshes, visibleA
     const handler = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target && /^(input|textarea|select)$/i.test(target.tagName)) return;
-      if (event.code === "Numpad1") { event.preventDefault(); applyView(event.ctrlKey ? "back" : "front"); }
-      else if (event.code === "Numpad3") { event.preventDefault(); applyView(event.ctrlKey ? "right" : "left"); }
-      else if (event.code === "Numpad7") { event.preventDefault(); applyView("top"); }
-      else if (event.code === "Numpad9") { event.preventDefault(); applyView("bottom"); }
-      else if (event.code === "Numpad5") { event.preventDefault(); toggleProjection(); }
-      else if (event.ctrlKey && event.key.toLowerCase() === "g") { event.preventDefault(); toggleGizmo(); }
-      else if (event.ctrlKey && event.key.toLowerCase() === "l") { event.preventDefault(); toggleGizmoSpace(); }
-      else if (!event.ctrlKey && !event.altKey && !event.metaKey && event.code === "KeyR" && !latestRef.current.cameraEdit) { event.preventDefault(); toggleGizmoMode(); }
+      const views = [["anchors.viewFront", "front"], ["anchors.viewBack", "back"], ["anchors.viewLeft", "left"], ["anchors.viewRight", "right"], ["anchors.viewTop", "top"], ["anchors.viewBottom", "bottom"]] as const;
+      const view = views.find(([id]) => shortcutMatches(id, event));
+      if (view) { event.preventDefault(); applyView(view[1]); }
+      else if (shortcutMatches("anchors.projection", event)) { event.preventDefault(); toggleProjection(); }
+      else if (shortcutMatches("anchors.gizmo", event)) { event.preventDefault(); toggleGizmo(); }
+      else if (shortcutMatches("anchors.gizmoSpace", event)) { event.preventDefault(); toggleGizmoSpace(); }
+      else if (shortcutMatches("anchors.gizmoMode", event) && !latestRef.current.cameraEdit) { event.preventDefault(); toggleGizmoMode(); }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);

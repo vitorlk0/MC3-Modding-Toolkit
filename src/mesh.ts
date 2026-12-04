@@ -58,6 +58,10 @@ export type MeshGeometry = {
   /** Per vertex: the 4 damage bytes (VU stream 3), as the unpack delivers them. Native pieces carry
    *  per-vertex crash deformation here; the converter writes 80 80 80 00. */
   vertexDamage: Uint8Array;
+  /** Per vertex: 1 when the strip triangle it closes is drawn (face flag clear, KB §10.6), 0 when it
+   *  is skipped. Two drawn triangles of a packet share stored vertices only when their closing
+   *  vertices are at most 2 apart; that is how the file says which triangles are really joined. */
+  vertexFaceEnabled: Uint8Array;
 };
 
 export type MeshBlock = { offset: number; size: number; vertexCount: number };
@@ -508,6 +512,7 @@ function parseMeshAt(name: string, bytes: Uint8Array, meshOffset: number, vaToOf
   const vertexGroupIndices: number[] = [];
   const vertexNormalOffsets: number[] = [];
   const vertexDamage: number[] = [];
+  const vertexFaceEnabled: number[] = [];
   const indices: number[] = [];
   const triangleSources: number[] = [];
   let packetVertices = 0;
@@ -669,7 +674,7 @@ function parseMeshAt(name: string, bytes: Uint8Array, meshOffset: number, vaToOf
         const base = positions.length / 3;
         const packetIndex = packets.length;
         packets.push({ ...packet, group, block, firstVertex: base });
-        for (const vertex of vertices) { positions.push(...vertex.xyz); normals.push(...vertex.normal); uvs.push(...vertex.uv); vertexShaderIds.push(shaderId); vertexGroupIndices.push(group); vertexNormalOffsets.push(vertex.normalOffset); vertexDamage.push(...vertex.damage); }
+        for (const vertex of vertices) { positions.push(...vertex.xyz); normals.push(...vertex.normal); uvs.push(...vertex.uv); vertexShaderIds.push(shaderId); vertexGroupIndices.push(group); vertexNormalOffsets.push(vertex.normalOffset); vertexDamage.push(...vertex.damage); vertexFaceEnabled.push(vertex.faceEnabled ? 1 : 0); }
         for (let index = 2; index < vertices.length; index += 1) {
           if (!vertices[index].faceEnabled) continue;
           let triangle: [number, number, number] = index % 2 === 0 ? [index - 2, index - 1, index] : [index - 1, index - 2, index];
@@ -712,6 +717,7 @@ function parseMeshAt(name: string, bytes: Uint8Array, meshOffset: number, vaToOf
     triangleSources: new Uint32Array(triangleSources),
     vertexNormalOffsets: new Uint32Array(vertexNormalOffsets),
     vertexDamage: new Uint8Array(vertexDamage),
+    vertexFaceEnabled: new Uint8Array(vertexFaceEnabled),
   };
 }
 

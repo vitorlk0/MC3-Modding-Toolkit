@@ -14,6 +14,7 @@ import { loadRecent, pushRecent, saveRecent } from "./recent-paths";
 import { carTextureCandidate, listCarTextures, uvTriangles } from "../src/car-textures";
 import { parseEmbeddedMesh, parseMeshPck, type MeshGeometry } from "../src/mesh";
 import { hex, type PckDocument } from "../src/pck";
+import { shortcutMatches } from "./shortcuts";
 
 /**
  * Textures — find, preview, export and replace the PS2 indexed textures inside one PCK. A car PCK's
@@ -412,18 +413,19 @@ export function TextureWorkspace({ active, dropped, onConsumeDrop, onStatus, isP
   useEffect(() => {
     if (!active) return;
     const key = (event: KeyboardEvent) => {
-      const pressed = event.key.toLowerCase();
-      if (event.ctrlKey || event.metaKey) {
-        if (pressed === "o") { event.preventDefault(); void browse(); }
-        else if (pressed === "s") { event.preventDefault(); event.shiftKey ? void saveAs() : save(); }
-        else if (pressed === "z" && !event.shiftKey) { event.preventDefault(); undo(); }
-        else if (pressed === "y" || (pressed === "z" && event.shiftKey)) { event.preventDefault(); redo(); }
-        else if (pressed === "e") { event.preventDefault(); void (event.shiftKey ? exportCurrent() : exportAll()); }
-        else if (pressed === "i") { event.preventDefault(); void (event.shiftKey ? importLevel() : importAll()); }
-        return;
-      }
-      if (event.key === "F5" && !exact) { event.preventDefault(); startScan(); return; }
-      if (isTyping(event.target)) return;
+      // Open, Save, Undo and Redo are the app's own combos, acting on this tab's file.
+      const ctrl = event.ctrlKey || event.metaKey;
+      if (shortcutMatches("global.open", event)) { event.preventDefault(); void browse(); return; }
+      if (shortcutMatches("global.saveAs", event)) { event.preventDefault(); void saveAs(); return; }
+      if (shortcutMatches("global.save", event)) { event.preventDefault(); save(); return; }
+      if (shortcutMatches("global.undo", event)) { event.preventDefault(); undo(); return; }
+      if (shortcutMatches("global.redo", event)) { event.preventDefault(); redo(); return; }
+      if (shortcutMatches("textures.exportCurrent", event)) { event.preventDefault(); void exportCurrent(); return; }
+      if (shortcutMatches("textures.exportAll", event)) { event.preventDefault(); void exportAll(); return; }
+      if (shortcutMatches("textures.importLevel", event)) { event.preventDefault(); void importLevel(); return; }
+      if (shortcutMatches("textures.importAll", event)) { event.preventDefault(); void importAll(); return; }
+      if (shortcutMatches("textures.rescan", event) && !exact) { event.preventDefault(); startScan(); return; }
+      if (ctrl || isTyping(event.target)) return;
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); nudge((event.key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 0x10 : 1)); return; }
       const number = ["1", "2", "3", "4"].indexOf(event.key);
       if (number >= 0 && candidate && hasMips(candidate) && mipLevels(candidate)[number]) { event.preventDefault(); showCandidate(candidate, mipLevels(candidate)[number][0]); }
